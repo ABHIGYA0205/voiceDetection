@@ -496,7 +496,7 @@ def evaluate_audio(
     max_duration_seconds: float | None = None,
     min_speech_seconds: float | None = None,
 ) -> FileInferenceResult:
-    """Evaluate an audio file using canonical windowing, shared EnergyVAD, and TemporalDecisionPolicy.
+    """Evaluate audio with canonical windowing, reliability gating, and temporal policy.
 
     Args:
         source: Audio file path, bytes, or buffer.
@@ -717,7 +717,7 @@ def evaluate_audio(
         chunk = lw.samples
         start_sec = lw.start_time
         end_sec = lw.end_time
-        chunk_quality = compute_quality_metrics(chunk)
+        chunk_quality = compute_quality_metrics(chunk, sample_rate=target_sr)
         speech_sec = vad.compute_speech_duration(chunk, target_sr)
 
         reliability = assess_input_reliability(

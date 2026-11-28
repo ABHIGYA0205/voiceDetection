@@ -162,8 +162,9 @@ class StreamingSession:
     """Isolated, framework-independent streaming audio session.
 
     Handles stateful resampling to 16 kHz mono, shared canonical ring-buffered windowing,
-    shared EnergyVAD gating, bounded backpressure queuing (at most 1 in-flight inference
-    and 1 pending window), continuity segment resets, and temporal decision tracking.
+    shared energy-VAD and interference-reliability gating, bounded backpressure queuing
+    (at most 1 in-flight inference and 1 pending window), continuity segment resets, and
+    temporal decision tracking.
     """
 
     def __init__(
@@ -359,7 +360,7 @@ class StreamingSession:
             tuple[WindowForInference | None, StreamingAbstention | None]: Exactly one of
             the two elements is non-None.
         """
-        metrics = compute_quality_metrics(lw.samples)
+        metrics = compute_quality_metrics(lw.samples, sample_rate=self.sample_rate)
         speech_sec = self.vad.compute_speech_duration(lw.samples, self.sample_rate)
         reliability = assess_input_reliability(
             metrics=metrics,

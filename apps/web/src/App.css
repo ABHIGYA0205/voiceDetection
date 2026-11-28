@@ -1173,6 +1173,9 @@ body {
 }
 
 .badge-quality.status-clipped,
+.badge-quality.status-impulsive_interference,
+.badge-quality.status-tonal_interference,
+.badge-quality.status-noise_like,
 .badge-quality.status-low_energy,
 .badge-quality.status-marginal_snr {
   background: rgba(245, 158, 11, 0.1);

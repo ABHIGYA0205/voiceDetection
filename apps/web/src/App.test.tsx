@@ -36,6 +36,16 @@ const cleanQualityMetrics: AudioQualityMetrics = {
   is_clipped: false,
   is_silent: false,
   snr_db_estimate: 24.5,
+  spectral_entropy: 0.25,
+  spectral_flatness: 0.02,
+  spectral_centroid_hz: 900.0,
+  zero_crossing_rate: 0.08,
+  rms_variability: 0.45,
+  crest_factor: 3.0,
+  interference_features_computed: true,
+  is_noise_like: false,
+  is_tonal_interference: false,
+  is_impulsive: false,
   quality_status: 'clean',
 };
 
@@ -2318,6 +2328,53 @@ describe('VoiceShield Dashboard State Transitions & Rendering', () => {
           expect(res.value.state).toBe('insufficient');
           expect(res.value.origin_verdict_allowed).toBe(false);
           expect(res.value.reasons).toEqual(['insufficient_speech', 'severe_clipping']);
+        }
+      });
+
+      it('Invariant: noise, tonal, and impulse reasons are accepted only in deterministic order', () => {
+        const accepted = validateInputReliability({
+          state: 'limited',
+          reasons: ['impulsive_interference', 'tonal_interference', 'noise_like_signal'],
+          explanation: 'Procedural interference gate abstained before model inference.',
+          origin_verdict_allowed: false,
+        });
+        expect(accepted.valid).toBe(true);
+
+        const rejected = validateInputReliability({
+          state: 'limited',
+          reasons: ['noise_like_signal', 'tonal_interference'],
+          explanation: 'Reasons are reversed.',
+          origin_verdict_allowed: false,
+        });
+        expect(rejected.valid).toBe(false);
+        if (!rejected.valid) {
+          expect(rejected.error).toMatch(/order/i);
+        }
+      });
+
+      it('Invariant: extended noise diagnostics validate when present and reject malformed values', () => {
+        const accepted = validateQualityMetrics({
+          ...cleanQualityMetrics,
+          spectral_entropy: 0.91,
+          spectral_flatness: 0.52,
+          spectral_centroid_hz: 3100,
+          zero_crossing_rate: 0.49,
+          rms_variability: 0.06,
+          crest_factor: 4.2,
+          is_noise_like: true,
+          is_tonal_interference: false,
+          is_impulsive: false,
+          quality_status: 'noise_like',
+        });
+        expect(accepted.valid).toBe(true);
+
+        const rejected = validateQualityMetrics({
+          ...cleanQualityMetrics,
+          spectral_entropy: 1.1,
+        });
+        expect(rejected.valid).toBe(false);
+        if (!rejected.valid) {
+          expect(rejected.error).toMatch(/spectral_entropy/i);
         }
       });
 

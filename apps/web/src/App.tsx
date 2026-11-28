@@ -33,6 +33,9 @@ export const REASON_ORDER: readonly ReliabilityReason[] = [
   'silent_audio',
   'insufficient_speech',
   'severe_clipping',
+  'impulsive_interference',
+  'tonal_interference',
+  'noise_like_signal',
   'low_energy',
   'marginal_snr',
 ] as const;
@@ -45,6 +48,9 @@ export const INSUFFICIENT_REASONS: ReadonlySet<ReliabilityReason> = new Set([
 
 export const LIMITED_REASONS: ReadonlySet<ReliabilityReason> = new Set([
   'severe_clipping',
+  'impulsive_interference',
+  'tonal_interference',
+  'noise_like_signal',
   'low_energy',
   'marginal_snr',
 ]);
@@ -53,6 +59,9 @@ export const ALLOWED_QUALITY_STATUSES: ReadonlySet<AudioQualityStatus> = new Set
   'empty',
   'silent',
   'clipped',
+  'impulsive_interference',
+  'tonal_interference',
+  'noise_like',
   'low_energy',
   'marginal_snr',
   'clean',
@@ -220,6 +229,32 @@ export function validateQualityMetrics(raw: unknown):
   if (typeof q.snr_db_estimate !== 'number' || !Number.isFinite(q.snr_db_estimate)) {
     return { valid: false, error: 'snr_db_estimate must be a finite number' };
   }
+  for (const key of ['spectral_entropy', 'spectral_flatness', 'zero_crossing_rate'] as const) {
+    if (hasKey(q, key)) {
+      const value = q[key];
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) {
+        return { valid: false, error: `${key} must be a finite number in [0, 1] when provided` };
+      }
+    }
+  }
+  for (const key of ['spectral_centroid_hz', 'rms_variability', 'crest_factor'] as const) {
+    if (hasKey(q, key)) {
+      const value = q[key];
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+        return { valid: false, error: `${key} must be a finite non-negative number when provided` };
+      }
+    }
+  }
+  for (const key of [
+    'interference_features_computed',
+    'is_noise_like',
+    'is_tonal_interference',
+    'is_impulsive',
+  ] as const) {
+    if (hasKey(q, key) && typeof q[key] !== 'boolean') {
+      return { valid: false, error: `${key} must be a boolean when provided` };
+    }
+  }
   if (
     typeof q.quality_status !== 'string' ||
     !ALLOWED_QUALITY_STATUSES.has(q.quality_status as AudioQualityStatus)
@@ -236,6 +271,25 @@ export function validateQualityMetrics(raw: unknown):
       is_clipped: q.is_clipped as boolean,
       is_silent: q.is_silent as boolean,
       snr_db_estimate: q.snr_db_estimate as number,
+      spectral_entropy:
+        typeof q.spectral_entropy === 'number' ? q.spectral_entropy : undefined,
+      spectral_flatness:
+        typeof q.spectral_flatness === 'number' ? q.spectral_flatness : undefined,
+      spectral_centroid_hz:
+        typeof q.spectral_centroid_hz === 'number' ? q.spectral_centroid_hz : undefined,
+      zero_crossing_rate:
+        typeof q.zero_crossing_rate === 'number' ? q.zero_crossing_rate : undefined,
+      rms_variability:
+        typeof q.rms_variability === 'number' ? q.rms_variability : undefined,
+      crest_factor: typeof q.crest_factor === 'number' ? q.crest_factor : undefined,
+      interference_features_computed:
+        typeof q.interference_features_computed === 'boolean'
+          ? q.interference_features_computed
+          : undefined,
+      is_noise_like: typeof q.is_noise_like === 'boolean' ? q.is_noise_like : undefined,
+      is_tonal_interference:
+        typeof q.is_tonal_interference === 'boolean' ? q.is_tonal_interference : undefined,
+      is_impulsive: typeof q.is_impulsive === 'boolean' ? q.is_impulsive : undefined,
       quality_status: q.quality_status as AudioQualityStatus,
     },
   };

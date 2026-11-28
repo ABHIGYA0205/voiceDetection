@@ -21,6 +21,9 @@ export type ReliabilityReason =
   | 'silent_audio'
   | 'insufficient_speech'
   | 'severe_clipping'
+  | 'impulsive_interference'
+  | 'tonal_interference'
+  | 'noise_like_signal'
   | 'low_energy'
   | 'marginal_snr';
 
@@ -35,6 +38,9 @@ export type AudioQualityStatus =
   | 'empty'
   | 'silent'
   | 'clipped'
+  | 'impulsive_interference'
+  | 'tonal_interference'
+  | 'noise_like'
   | 'low_energy'
   | 'marginal_snr'
   | 'clean';
@@ -46,6 +52,16 @@ export interface AudioQualityMetrics {
   is_clipped: boolean;
   is_silent: boolean;
   snr_db_estimate: number;
+  spectral_entropy?: number;
+  spectral_flatness?: number;
+  spectral_centroid_hz?: number;
+  zero_crossing_rate?: number;
+  rms_variability?: number;
+  crest_factor?: number;
+  interference_features_computed?: boolean;
+  is_noise_like?: boolean;
+  is_tonal_interference?: boolean;
+  is_impulsive?: boolean;
   quality_status: AudioQualityStatus;
 }
 

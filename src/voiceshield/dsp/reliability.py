@@ -13,7 +13,17 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from voiceshield.dsp.quality import AudioQualityMetrics
+from voiceshield.dsp.quality import (
+    HIGH_FREQUENCY_ZCR_THRESHOLD,
+    IMPULSIVE_CREST_FACTOR_THRESHOLD,
+    LOW_FREQUENCY_ENTROPY_THRESHOLD,
+    LOW_FREQUENCY_ZCR_THRESHOLD,
+    MIN_INTERFERENCE_RMS,
+    NOISE_ENTROPY_THRESHOLD,
+    NOISE_RMS_VARIABILITY_THRESHOLD,
+    TONAL_ENTROPY_THRESHOLD,
+    AudioQualityMetrics,
+)
 
 
 class ReliabilityState(StrEnum):
@@ -31,6 +41,9 @@ class ReliabilityReason(StrEnum):
     SILENT_AUDIO = "silent_audio"
     INSUFFICIENT_SPEECH = "insufficient_speech"
     SEVERE_CLIPPING = "severe_clipping"
+    IMPULSIVE_INTERFERENCE = "impulsive_interference"
+    TONAL_INTERFERENCE = "tonal_interference"
+    NOISE_LIKE_SIGNAL = "noise_like_signal"
     LOW_ENERGY = "low_energy"
     MARGINAL_SNR = "marginal_snr"
 
@@ -41,6 +54,9 @@ REASON_ORDER: tuple[ReliabilityReason, ...] = (
     ReliabilityReason.SILENT_AUDIO,
     ReliabilityReason.INSUFFICIENT_SPEECH,
     ReliabilityReason.SEVERE_CLIPPING,
+    ReliabilityReason.IMPULSIVE_INTERFERENCE,
+    ReliabilityReason.TONAL_INTERFERENCE,
+    ReliabilityReason.NOISE_LIKE_SIGNAL,
     ReliabilityReason.LOW_ENERGY,
     ReliabilityReason.MARGINAL_SNR,
 )
@@ -56,13 +72,26 @@ INSUFFICIENT_REASONS: frozenset[ReliabilityReason] = frozenset(
 LIMITED_REASONS: frozenset[ReliabilityReason] = frozenset(
     {
         ReliabilityReason.SEVERE_CLIPPING,
+        ReliabilityReason.IMPULSIVE_INTERFERENCE,
+        ReliabilityReason.TONAL_INTERFERENCE,
+        ReliabilityReason.NOISE_LIKE_SIGNAL,
         ReliabilityReason.LOW_ENERGY,
         ReliabilityReason.MARGINAL_SNR,
     }
 )
 
 ALLOWED_QUALITY_STATUSES: frozenset[str] = frozenset(
-    {"empty", "silent", "clipped", "low_energy", "marginal_snr", "clean"}
+    {
+        "empty",
+        "silent",
+        "clipped",
+        "impulsive_interference",
+        "tonal_interference",
+        "noise_like",
+        "low_energy",
+        "marginal_snr",
+        "clean",
+    }
 )
 
 
@@ -138,6 +167,12 @@ def _format_reason_detail(
         )
     if reason == ReliabilityReason.SEVERE_CLIPPING:
         return "severe digital clipping detected"
+    if reason == ReliabilityReason.IMPULSIVE_INTERFERENCE:
+        return "impulse-dominated interference detected"
+    if reason == ReliabilityReason.TONAL_INTERFERENCE:
+        return "stationary tonal interference detected outside the conservative speech band"
+    if reason == ReliabilityReason.NOISE_LIKE_SIGNAL:
+        return "stationary high-entropy signal is consistent with noise-dominated input"
     if reason == ReliabilityReason.LOW_ENERGY:
         return "audio signal energy is low (RMS < 0.01)"
     if reason == ReliabilityReason.MARGINAL_SNR:
@@ -203,6 +238,27 @@ def assess_input_reliability(
             f"AudioQualityMetrics.snr_db_estimate must be a finite float, got {metrics.snr_db_estimate}"
         )
 
+    bounded_features = {
+        "spectral_entropy": metrics.spectral_entropy,
+        "spectral_flatness": metrics.spectral_flatness,
+        "zero_crossing_rate": metrics.zero_crossing_rate,
+    }
+    for field_name, value in bounded_features.items():
+        if not math.isfinite(value) or not (0.0 <= value <= 1.0):
+            raise ValueError(
+                f"AudioQualityMetrics.{field_name} must be finite and in range [0, 1], got {value}"
+            )
+    non_negative_features = {
+        "spectral_centroid_hz": metrics.spectral_centroid_hz,
+        "rms_variability": metrics.rms_variability,
+        "crest_factor": metrics.crest_factor,
+    }
+    for field_name, value in non_negative_features.items():
+        if not math.isfinite(value) or value < 0.0:
+            raise ValueError(
+                f"AudioQualityMetrics.{field_name} must be finite and >= 0, got {value}"
+            )
+
     if not isinstance(active_speech_seconds, (int, float)) or isinstance(
         active_speech_seconds, bool
     ):
@@ -239,6 +295,46 @@ def assess_input_reliability(
     is_silent = (metrics.is_silent or metrics.quality_status == "silent") and not is_empty
     is_insufficient_speech = active_speech_sec < req_min_sec
     is_clipped = bool(metrics.is_clipped or metrics.quality_status == "clipped")
+    has_interference_energy = metrics.rms >= MIN_INTERFERENCE_RMS
+    derived_impulsive = bool(
+        metrics.interference_features_computed
+        and has_interference_energy
+        and metrics.crest_factor >= IMPULSIVE_CREST_FACTOR_THRESHOLD
+    )
+    derived_tonal_interference = bool(
+        metrics.interference_features_computed
+        and has_interference_energy
+        and metrics.rms_variability <= NOISE_RMS_VARIABILITY_THRESHOLD
+        and (
+            (
+                metrics.zero_crossing_rate < LOW_FREQUENCY_ZCR_THRESHOLD
+                and metrics.spectral_entropy <= LOW_FREQUENCY_ENTROPY_THRESHOLD
+            )
+            or (
+                metrics.zero_crossing_rate >= HIGH_FREQUENCY_ZCR_THRESHOLD
+                and metrics.spectral_entropy <= TONAL_ENTROPY_THRESHOLD
+            )
+        )
+    )
+    derived_noise_like = bool(
+        metrics.interference_features_computed
+        and has_interference_energy
+        and metrics.spectral_entropy >= NOISE_ENTROPY_THRESHOLD
+        and metrics.rms_variability <= NOISE_RMS_VARIABILITY_THRESHOLD
+    )
+    is_impulsive = bool(
+        metrics.is_impulsive
+        or metrics.quality_status == "impulsive_interference"
+        or derived_impulsive
+    )
+    is_tonal_interference = bool(
+        metrics.is_tonal_interference
+        or metrics.quality_status == "tonal_interference"
+        or derived_tonal_interference
+    )
+    is_noise_like = bool(
+        metrics.is_noise_like or metrics.quality_status == "noise_like" or derived_noise_like
+    )
     is_low_energy = (metrics.quality_status == "low_energy") or (
         metrics.rms < 0.01 and not is_empty and not is_silent
     )
@@ -255,6 +351,12 @@ def assess_input_reliability(
         triggered.add(ReliabilityReason.INSUFFICIENT_SPEECH)
     if is_clipped:
         triggered.add(ReliabilityReason.SEVERE_CLIPPING)
+    if is_impulsive:
+        triggered.add(ReliabilityReason.IMPULSIVE_INTERFERENCE)
+    if is_tonal_interference:
+        triggered.add(ReliabilityReason.TONAL_INTERFERENCE)
+    if is_noise_like:
+        triggered.add(ReliabilityReason.NOISE_LIKE_SIGNAL)
     if is_low_energy:
         triggered.add(ReliabilityReason.LOW_ENERGY)
     if is_marginal_snr:

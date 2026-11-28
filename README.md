@@ -328,3 +328,19 @@ make validate-asvspoof5-rights
 ```
 
 The full findings and original maintainer-question draft are in [`docs/asvspoof5_rights_clarification.md`](docs/asvspoof5_rights_clarification.md). The draft was subsequently sent after explicit user review, but no authoritative response or rights approval has been recorded. Do not accept terms, acquire data, or infer evaluation permission from the clarification packet.
+
+---
+
+## 11. Noise and Fuzzy-Recording Reliability Gate
+
+Obvious energetic noise must not become a HIGH synthetic-speech advisory merely because the energy VAD treats it as active or a model emits a high raw score. VoiceShield now computes conservative spectral entropy, flatness, centroid, zero-crossing, frame-energy variability, and crest-factor diagnostics before inference.
+
+Stationary noise-like, extreme tonal, and impulse-dominated windows are marked `limited`, never passed to the detector, and emit null scores and logits. Uploaded files and live streams share the same gate. Any limited window forces whole-file aggregation to `limited_reliability` / `uncertain`, never LOW or HIGH.
+
+The regression suite uses fixed-seed procedural noise only—no external corpus, user recording, checkpoint, or model output—and includes an adversarial detector that would return 0.999 if called:
+
+```bash
+make test-noise-robustness
+```
+
+These deterministic thresholds close a known false-HIGH path but are not calibrated accuracy claims and do not cover every noise, codec, language, microphone, or mixed-speech condition. See [`docs/noise_robustness.md`](docs/noise_robustness.md) for the exact thresholds, tests, and limitations.
