@@ -217,8 +217,9 @@ def test_documentation_states_findings_and_unsent_contact_boundary() -> None:
     assert "not legal advice" in text
     assert "Bona fide content is materially clearer" in text
     assert "Spoof content remains the main rights blocker" in text
-    assert "Maintainer-question draft — not sent" in text
-    assert "No message should be sent" in text
+    assert "Original maintainer-question draft" in text
+    assert "sent only after the user reviewed and explicitly authorized" in text
+    assert "No authoritative response" in text
     assert ASVSPOOF5_CLARIFICATION_BASE_COMMIT in text
     assert EXPECTED_MANIFEST_HASH in text
 

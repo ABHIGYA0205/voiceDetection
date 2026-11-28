@@ -327,4 +327,4 @@ Validate the packet, capture manifest, frozen C2/C3 inputs, and unchanged regist
 make validate-asvspoof5-rights
 ```
 
-The full findings and unsent maintainer-question draft are in [`docs/asvspoof5_rights_clarification.md`](docs/asvspoof5_rights_clarification.md). Do not contact maintainers, accept terms, acquire data, or infer evaluation permission from the clarification packet without explicit human approval.
+The full findings and original maintainer-question draft are in [`docs/asvspoof5_rights_clarification.md`](docs/asvspoof5_rights_clarification.md). The draft was subsequently sent after explicit user review, but no authoritative response or rights approval has been recorded. Do not accept terms, acquire data, or infer evaluation permission from the clarification packet.

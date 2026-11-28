@@ -11,6 +11,12 @@ redistributing data.
 ASVspoof 5 remains `planned` with a `pending` rights decision and no allowed
 purposes. The recommended disposition remains `defer_pending_conditions`.
 
+**Post-packet contact update:** after explicit user review, the maintainer-question
+draft below was sent to the official contact address. No authoritative response
+or rights approval has been recorded. Sending the request did not change any
+registry, acquisition, evaluation, training, product-use, or redistribution
+boundary.
+
 Stage C4-A did not download audio, corpus archives, the protocol archive, model
 weights, or any other dataset payload. It did not create an account or accept
 terms. It captured only public legal text, release metadata, README files,
@@ -149,7 +155,7 @@ A qualified reviewer must determine:
 - the legal or methodological status of the historic challenge rules for
   current direct use.
 
-## Maintainer-question draft — not sent
+## Original maintainer-question draft
 
 **Proposed recipient:** `info@asvspoof.org`
 
@@ -197,8 +203,9 @@ research-evaluation review
 > If possible, a public clarification or an update to the Zenodo README would
 > help other researchers perform the same review. Thank you.
 
-No message should be sent until the user reviews and explicitly authorizes the
-outbound contact.
+At packet creation, this draft did not authorize outbound contact. It was later
+sent only after the user reviewed and explicitly authorized that action. No
+response or change in rights status has been recorded.
 
 ## Proposed minimum boundary if a later human review approves
 
