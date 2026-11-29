@@ -44,6 +44,7 @@ from voiceshield.models.aasist_adapter import AASISTLDetector
 from voiceshield.models.base import BaseDetector
 from voiceshield.pipeline.file_evaluator import FileInferenceResult, evaluate_audio
 from voiceshield.reproducibility.metadata import _compute_file_sha256
+from voiceshield.streaming.finalization import finalize_streaming_verdict
 from voiceshield.streaming.policy import DecisionState, TemporalDecision
 from voiceshield.streaming.session import StreamingSession, WindowForInference
 from voiceshield.streaming.vad import EnergyVAD
@@ -239,12 +240,15 @@ def _replay_stream(
     decisions: list[TemporalDecision] = []
     window_diagnostics: dict[int, tuple[InputReliabilityAssessment, AudioQualityMetrics]] = {}
     abstained_indices: set[int] = set()
+    eligible_evaluated = 0
 
     def score(window: WindowForInference) -> None:
+        nonlocal eligible_evaluated
         window_diagnostics[window.window_index] = (window.input_reliability, window.quality_metrics)
         decision = session.complete_inference(
             synthetic_score=detector.predict(window.samples).synthetic_score, window=window
         )
+        eligible_evaluated += 1
         if decision is not None:
             decisions.append(decision)
 
@@ -289,13 +293,20 @@ def _replay_stream(
 
     sorted_decisions = sorted(decisions, key=lambda decision: decision.window_index)
     stream_alerts = first_high_times(sorted_decisions)
-    stream_origin_allowed = session.reliable_window_count > 0
-    covered = stream_origin_allowed and (
-        bool(stream_alerts)
-        or any(
-            d.state == DecisionState.LOW and d.window_index not in abstained_indices
-            for d in sorted_decisions
-        )
+    finalization = finalize_streaming_verdict(
+        total_windows_generated=session.total_windows_generated,
+        limited_reliability_window_count=session.limited_reliability_window_count,
+        degraded_quality_window_count=session.degraded_quality_window_count,
+        total_eligible_evaluated=eligible_evaluated,
+        policy_decision_state=session.temporal_policy.current_state,
+        had_model_inference_error=False,
+    )
+    stream_status = finalization.status
+    final_decision_state = finalization.final_decision_state
+    stream_origin_allowed = finalization.quality_origin_verdict_allowed
+    covered = bool(
+        stream_origin_allowed
+        and final_decision_state in (DecisionState.LOW.value, DecisionState.HIGH.value)
     )
 
     fallback_rel = (
@@ -316,25 +327,15 @@ def _replay_stream(
     if not rel_list and verified is not None:
         reason_set.update(r.value for r in verified.fallback_reliability.reasons)
 
-    if session.total_windows_generated == 0:
-        stream_status = (
-            "limited_reliability"
-            if fallback_rel == ReliabilityState.LIMITED
-            else "insufficient_evidence"
-        )
-    elif session.reliable_window_count > 0:
-        stream_status = "success"
-    elif session.limited_reliability_window_count > 0:
-        stream_status = "limited_reliability"
+    if not stream_origin_allowed and stream_status == "limited_reliability":
+        primary_reliability = ReliabilityState.LIMITED.value
     else:
-        stream_status = "insufficient_evidence"
-
-    primary_reliability = _select_primary_reliability(
-        eligible_count=session.reliable_window_count,
-        limited_count=session.limited_reliability_window_count,
-        total_windows=session.total_windows_generated,
-        fallback_state=fallback_rel,
-    )
+        primary_reliability = _select_primary_reliability(
+            eligible_count=session.reliable_window_count,
+            limited_count=session.limited_reliability_window_count,
+            total_windows=session.total_windows_generated,
+            fallback_state=fallback_rel,
+        )
     primary_quality = _select_primary_quality_status(qual_list, fallback_qual)
     window_scores = tuple(
         float(d.synthetic_score)
@@ -344,7 +345,7 @@ def _replay_stream(
     )
     outcome = PathOutcome(
         status=stream_status,
-        decision_state=session.temporal_policy.current_state.value,
+        decision_state=final_decision_state,
         origin_verdict_allowed=stream_origin_allowed,
         covered=covered,
         abstained=not covered,
@@ -567,7 +568,12 @@ def select_threshold(scores: list[float], target_fpr: float) -> float:
     return max(0.0, math.nextafter(descending[allowed], math.inf))
 
 
-def candidate_observation(trace: tuple[tuple[float, float], ...], threshold: float) -> Observation:
+def candidate_observation(
+    trace: tuple[tuple[float, float], ...],
+    threshold: float,
+    *,
+    path_origin_allowed: bool = True,
+) -> Observation:
     alerts = []
     previous_high = False
     for score, end in trace:
@@ -575,7 +581,10 @@ def candidate_observation(trace: tuple[tuple[float, float], ...], threshold: flo
         if high and not previous_high:
             alerts.append(end)
         previous_high = high
-    return Observation(any(score >= 0.0 for score, _ in trace), tuple(alerts))
+    return Observation(
+        path_origin_allowed and any(score >= 0.0 for score, _ in trace),
+        tuple(alerts),
+    )
 
 
 def wilson_ci_95(successes: int, total: int) -> dict[str, Any] | None:
@@ -915,6 +924,16 @@ def _policy_quality_category(trial: Trial, policy_name: str) -> str:
     return "unknown"
 
 
+def _candidate_origin_allowed(trial: Trial, policy_name: str) -> bool:
+    if policy_name == "file_top_2_with_short_files":
+        outcome = trial.short_file_outcome or trial.file_outcome
+    elif policy_name.startswith("stream_"):
+        outcome = trial.stream_outcome
+    else:
+        outcome = trial.file_outcome
+    return outcome.origin_verdict_allowed if outcome is not None else True
+
+
 def compare(trials: list[Trial], target_fpr: float) -> dict[str, Any]:
     """Fit candidate thresholds on dev and report each policy on unseen test data."""
     dev_genuine = [t for t in trials if t.record.split == "dev" and t.record.label == "bonafide"]
@@ -935,7 +954,14 @@ def compare(trials: list[Trial], target_fpr: float) -> dict[str, Any]:
         "file_current": [trial.file for trial in test],
         "stream_current": [trial.stream for trial in test],
         **{
-            name: [candidate_observation(trace(trial), thresholds[name]) for trial in test]
+            name: [
+                candidate_observation(
+                    trace(trial),
+                    thresholds[name],
+                    path_origin_allowed=_candidate_origin_allowed(trial, name),
+                )
+                for trial in test
+            ]
             for name, trace in candidate_traces.items()
         },
     }

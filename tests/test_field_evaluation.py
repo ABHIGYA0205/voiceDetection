@@ -12,13 +12,16 @@ from typing import Protocol
 import numpy as np
 import pytest
 import soundfile as sf
+from fastapi.testclient import TestClient
 
+from services.api.main import app
 from tests.test_file_reliability_integration import (
     CountingSpyDetector,
     make_clean_wav,
     make_clipped_wav,
     make_silence_wav,
 )
+from tests.test_streaming_reliability_integration import RecordingDetector
 from voiceshield.config.schema import VoiceShieldConfig, WindowingConfig
 from voiceshield.data.io import save_manifest
 from voiceshield.data.schema import ManifestRecord
@@ -396,7 +399,7 @@ def test_original_channels_optional_and_explicit_validation(
 def test_ledger_privacy_abstained_null_scores_slices_uncertainty_and_determinism(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    detector = FieldDetector(default_score=0.92)
+    detector = RecordingDetector(score=0.92)
     monkeypatch.setattr(field, "AASISTLDetector", lambda **kwargs: detector)
     monkeypatch.setattr(field, "collect_git_provenance", _clean_git_provenance)
 
@@ -875,3 +878,217 @@ def test_cli_allow_dirty_marks_report_non_final(
     assert payload["git"]["dirty"] is True
     assert payload["git"]["working_tree_patch_sha256"] is not None
     assert "Report SHA-256:" in captured.err
+
+
+def test_finalize_streaming_verdict_covers_all_branches() -> None:
+    from voiceshield.streaming import DecisionState, finalize_streaming_verdict
+
+    err = finalize_streaming_verdict(
+        total_windows_generated=3,
+        limited_reliability_window_count=0,
+        degraded_quality_window_count=0,
+        total_eligible_evaluated=2,
+        policy_decision_state=DecisionState.HIGH,
+        had_model_inference_error=True,
+    )
+    assert (err.status, err.final_reason, err.quality_origin_verdict_allowed) == (
+        "error",
+        "model_inference_error",
+        False,
+    )
+
+    empty = finalize_streaming_verdict(
+        total_windows_generated=0,
+        limited_reliability_window_count=0,
+        degraded_quality_window_count=0,
+        total_eligible_evaluated=0,
+        policy_decision_state=DecisionState.INSUFFICIENT_EVIDENCE,
+    )
+    assert (
+        empty.status,
+        empty.final_decision_state,
+        empty.quality_origin_verdict_allowed,
+    ) == ("insufficient_evidence", "insufficient_evidence", False)
+
+    limited = finalize_streaming_verdict(
+        total_windows_generated=4,
+        limited_reliability_window_count=1,
+        degraded_quality_window_count=1,
+        total_eligible_evaluated=3,
+        policy_decision_state=DecisionState.HIGH,
+    )
+    assert (
+        limited.status,
+        limited.final_reason,
+        limited.final_decision_state,
+        limited.quality_origin_verdict_allowed,
+    ) == ("limited_reliability", "signal_quality_degraded", "uncertain", False)
+
+    degraded = finalize_streaming_verdict(
+        total_windows_generated=4,
+        limited_reliability_window_count=0,
+        degraded_quality_window_count=1,
+        total_eligible_evaluated=3,
+        policy_decision_state=DecisionState.LOW,
+    )
+    assert (
+        degraded.status,
+        degraded.final_reason,
+        degraded.final_decision_state,
+        degraded.quality_origin_verdict_allowed,
+    ) == ("limited_reliability", "signal_quality_degraded", "uncertain", False)
+
+    success = finalize_streaming_verdict(
+        total_windows_generated=3,
+        limited_reliability_window_count=0,
+        degraded_quality_window_count=0,
+        total_eligible_evaluated=3,
+        policy_decision_state=DecisionState.HIGH,
+    )
+    assert (
+        success.status,
+        success.final_reason,
+        success.final_decision_state,
+        success.quality_origin_verdict_allowed,
+    ) == ("success", None, "high", True)
+
+    insuff = finalize_streaming_verdict(
+        total_windows_generated=2,
+        limited_reliability_window_count=0,
+        degraded_quality_window_count=0,
+        total_eligible_evaluated=0,
+        policy_decision_state=DecisionState.INSUFFICIENT_EVIDENCE,
+    )
+    assert (
+        insuff.status,
+        insuff.final_decision_state,
+        insuff.quality_origin_verdict_allowed,
+    ) == ("insufficient_evidence", "insufficient_evidence", False)
+
+
+def test_mixed_reliable_and_limited_stream_matches_websocket_and_excludes_covered_confusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A mixed recording retaining an earlier HIGH alert must abstain at stop parity with WS."""
+    sr = 16000
+    t_clean = np.arange(6 * sr, dtype=np.float32) / sr
+    clean_part = (
+        0.25
+        * (0.55 + 0.45 * np.sin(2.0 * np.pi * 3.0 * t_clean))
+        * (
+            np.sin(2.0 * np.pi * 190.0 * t_clean)
+            + 0.6 * np.sin(2.0 * np.pi * 456.0 * t_clean)
+            + 0.35 * np.sin(2.0 * np.pi * 969.0 * t_clean)
+        )
+    ).astype(np.float32)
+    t_clip = np.arange(sr, dtype=np.float32) / sr
+    clipped_part = np.clip(1.8 * np.sin(2.0 * np.pi * 220.0 * t_clip), -1.0, 1.0).astype(np.float32)
+    mixed_samples = np.concatenate([clean_part, clipped_part])
+    mixed_wav = tmp_path / "mixed_spoof.wav"
+    sf.write(mixed_wav, mixed_samples, sr, subtype="FLOAT")
+
+    dev_g = _make_speech_like_wav(tmp_path / "dev_g.wav", 6.0, f0_hz=160.0)
+    dev_s = _make_speech_like_wav(tmp_path / "dev_s.wav", 6.0, f0_hz=170.0)
+    test_g = _make_speech_like_wav(tmp_path / "test_g.wav", 7.0, f0_hz=180.0)
+
+    detector = RecordingDetector(score=0.92)
+    monkeypatch.setattr(field, "AASISTLDetector", lambda **kwargs: detector)
+    monkeypatch.setattr(field, "collect_git_provenance", _clean_git_provenance)
+
+    # Run identical 20 ms float32 frames through real FastAPI WebSocket /api/v1/stream.
+    with TestClient(app) as client:
+        orig_det = getattr(app.state, "detector", None)
+        app.state.detector = detector
+        try:
+            with client.websocket_connect("/api/v1/stream") as ws:
+                ws.send_json(
+                    {
+                        "type": "start",
+                        "sample_rate": sr,
+                        "channels": 1,
+                        "pcm_encoding": "float32",
+                    }
+                )
+                assert ws.receive_json()["type"] == "session_started"
+                block = sr // 50
+                for start in range(0, mixed_samples.size, block):
+                    ws.send_bytes(mixed_samples[start : start + block].tobytes())
+                ws.send_json({"type": "stop"})
+                ws_events = []
+                stop_ack = None
+                while True:
+                    msg = ws.receive_json()
+                    if msg["type"] == "session_stopped":
+                        stop_ack = msg
+                        break
+                    ws_events.append(msg)
+        finally:
+            app.state.detector = orig_det
+
+    assert stop_ack is not None
+    assert stop_ack["status"] == "limited_reliability"
+    assert stop_ack["final_reason"] == "signal_quality_degraded"
+    assert stop_ack["final_decision_state"] == "uncertain"
+    assert stop_ack["quality_origin_verdict_allowed"] is False
+    assert stop_ack["reliable_window_count"] > 0
+    assert stop_ack["limited_reliability_window_count"] > 0
+
+    records = [
+        _build_record(tmp_path, sample_id="dev-g", audio_path=dev_g, split="dev", label="bonafide"),
+        _build_record(tmp_path, sample_id="dev-s", audio_path=dev_s, split="dev", label="spoof"),
+        _build_record(
+            tmp_path, sample_id="test-g", audio_path=test_g, split="test", label="bonafide"
+        ),
+        _build_record(
+            tmp_path,
+            sample_id="mixed-spoof",
+            audio_path=mixed_wav,
+            split="test",
+            label="spoof",
+        ),
+    ]
+    manifest = tmp_path / "manifest.jsonl"
+    save_manifest(records, manifest)
+    report_out = tmp_path / "report.json"
+    assert (
+        field.main(
+            ["--manifest", str(manifest), "--target-fpr", "1.0", "--output", str(report_out)]
+        )
+        == 0
+    )
+
+    from voiceshield.config.loader import load_config
+    from voiceshield.config.schema import VoiceShieldConfig
+
+    cfg = load_config(None)
+    short_cfg = VoiceShieldConfig.model_validate(
+        {**cfg.model_dump(), "windowing": {**cfg.windowing.model_dump(), "allow_short_files": True}}
+    )
+    mixed_trial = field.replay_trial(records[-1], mixed_wav, detector, cfg, short_cfg)
+    assert mixed_trial.stream_outcome is not None
+    assert mixed_trial.stream_outcome.status == stop_ack["status"]
+    assert mixed_trial.stream_outcome.decision_state == stop_ack["final_decision_state"]
+    assert mixed_trial.stream_outcome.origin_verdict_allowed is False
+    assert mixed_trial.stream_outcome.covered is False
+    assert mixed_trial.stream_outcome.total_windows == stop_ack["total_windows_generated"]
+    assert mixed_trial.stream_outcome.eligible_windows == stop_ack["reliable_window_count"]
+    assert (
+        mixed_trial.stream_outcome.limited_windows == stop_ack["limited_reliability_window_count"]
+    )
+    assert mixed_trial.stream.covered is False
+    assert mixed_trial.stream.alert_times == (6.0,)
+
+    report = json.loads(report_out.read_text(encoding="utf-8"))
+    for policy_name in ("stream_current", "stream_unsmoothed_2_of_3", "file_current"):
+        policy_test = report["policies"][policy_name]["test"]
+        # Operational alert from earlier reliable HIGH windows is still counted operationally:
+        if policy_name.startswith("stream_"):
+            assert policy_test["operational_alert_metrics"]["spoof_alerted"] == 1
+        # Mixed/degraded recording is strictly excluded from covered TP/FP/TN/FN:
+        assert policy_test["coverage_by_class"]["spoof"]["covered"] == 0
+        assert policy_test["coverage_by_class"]["spoof"]["abstained"] == 1
+        assert policy_test["covered_origin_verdict_metrics"]["covered_spoof_trials"] == 0
+        assert policy_test["covered_origin_verdict_metrics"]["tp"] == 0
+        assert policy_test["covered_origin_verdict_metrics"]["fn"] == 0
+        # Clean test bonafide clip remains covered (FP=1 under default 0.92 spoof score):
+        assert policy_test["covered_origin_verdict_metrics"]["covered_bonafide_trials"] == 1

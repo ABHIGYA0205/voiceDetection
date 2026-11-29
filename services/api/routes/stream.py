@@ -35,6 +35,7 @@ from voiceshield.dsp.reliability import (
     InputReliabilityAssessment,
     ReliabilityState,
 )
+from voiceshield.streaming.finalization import finalize_streaming_verdict
 from voiceshield.streaming.policy import ReasonCode
 from voiceshield.streaming.session import (
     StreamingSession,
@@ -786,36 +787,18 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
 
                     elapsed = asyncio.get_event_loop().time() - stream_start_time
 
-                    if had_model_inference_error:
-                        final_status = "error"
-                        final_reason = "model_inference_error"
-                        final_decision_state = session.temporal_policy.current_state.value
-                        quality_origin_verdict_allowed = False
-                    elif session.total_windows_generated == 0:
-                        final_status = "insufficient_evidence"
-                        final_reason = ReasonCode.INSUFFICIENT_CONTIGUOUS_AUDIO.value
-                        final_decision_state = "insufficient_evidence"
-                        quality_origin_verdict_allowed = False
-                    elif session.limited_reliability_window_count > 0:
-                        final_status = "limited_reliability"
-                        final_reason = ReasonCode.SIGNAL_QUALITY_DEGRADED.value
-                        final_decision_state = "uncertain"
-                        quality_origin_verdict_allowed = False
-                    elif total_eligible_evaluated > 0 and session.degraded_quality_window_count > 0:
-                        final_status = "limited_reliability"
-                        final_reason = ReasonCode.SIGNAL_QUALITY_DEGRADED.value
-                        final_decision_state = "uncertain"
-                        quality_origin_verdict_allowed = False
-                    elif total_eligible_evaluated > 0:
-                        final_status = "success"
-                        final_reason = None
-                        final_decision_state = session.temporal_policy.current_state.value
-                        quality_origin_verdict_allowed = True
-                    else:
-                        final_status = "insufficient_evidence"
-                        final_reason = ReasonCode.INSUFFICIENT_SPEECH_DURATION.value
-                        final_decision_state = "insufficient_evidence"
-                        quality_origin_verdict_allowed = False
+                    finalization = finalize_streaming_verdict(
+                        total_windows_generated=session.total_windows_generated,
+                        limited_reliability_window_count=session.limited_reliability_window_count,
+                        degraded_quality_window_count=session.degraded_quality_window_count,
+                        total_eligible_evaluated=total_eligible_evaluated,
+                        policy_decision_state=session.temporal_policy.current_state,
+                        had_model_inference_error=had_model_inference_error,
+                    )
+                    final_status = finalization.status
+                    final_reason = finalization.final_reason
+                    final_decision_state = finalization.final_decision_state
+                    quality_origin_verdict_allowed = finalization.quality_origin_verdict_allowed
 
                     await websocket.send_json(
                         ServerStopAck(
