@@ -96,6 +96,11 @@ class WindowingConfig(StrictFrozenConfigModel):
         description="Root-mean-square (RMS) energy threshold for speech presence.",
     )
 
+    allow_short_files: bool = Field(
+        default=False,
+        description="Evaluate short uploads with model padding after checking the original speech and audio quality.",
+    )
+
     @field_validator("window_seconds", "hop_seconds", "min_speech_seconds", "energy_threshold")
     @classmethod
     def validate_finite_floats(cls, v: float, info: Any) -> float:
@@ -305,8 +310,14 @@ class VoiceShieldConfig(StrictFrozenConfigModel):
 
     def compute_hash(self) -> str:
         """Compute deterministic SHA-256 hash of this configuration."""
+        # Preserve the recorded identity of configurations that use the original windowing path.
+        config = self.model_dump(
+            exclude=None
+            if self.windowing.allow_short_files
+            else {"windowing": {"allow_short_files"}}
+        )
         canonical_json = json.dumps(
-            self.model_dump(),
+            config,
             sort_keys=True,
             separators=(",", ":"),
             allow_nan=False,

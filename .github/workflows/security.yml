@@ -2,7 +2,7 @@ name: Security
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, research/v0.2.0]
   push:
     branches: [main]
   schedule:
