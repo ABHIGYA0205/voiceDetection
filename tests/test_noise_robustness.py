@@ -107,6 +107,10 @@ def make_low_frequency_hum() -> np.ndarray[Any, np.dtype[np.float32]]:
     return np.asarray(0.08 * np.sin(2.0 * np.pi * 50.0 * _time_axis()), dtype=np.float32)
 
 
+def make_60_hz_hum() -> np.ndarray[Any, np.dtype[np.float32]]:
+    return np.asarray(0.08 * np.sin(2.0 * np.pi * 60.0 * _time_axis()), dtype=np.float32)
+
+
 def make_high_frequency_buzz() -> np.ndarray[Any, np.dtype[np.float32]]:
     return np.asarray(0.08 * np.sin(2.0 * np.pi * 4000.0 * _time_axis()), dtype=np.float32)
 
@@ -133,6 +137,12 @@ INTERFERENCE_CASES: tuple[
     (
         "hum",
         make_low_frequency_hum,
+        "tonal_interference",
+        ReliabilityReason.TONAL_INTERFERENCE,
+    ),
+    (
+        "hum_60hz",
+        make_60_hz_hum,
         "tonal_interference",
         ReliabilityReason.TONAL_INTERFERENCE,
     ),

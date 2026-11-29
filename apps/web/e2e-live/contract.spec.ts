@@ -1,6 +1,17 @@
 import { test, expect, type Page } from '@playwright/test';
 
 const missingPreviewUrl = 'http://127.0.0.1:5182';
+const ALLOWED_QUALITY_STATUSES = [
+  'empty',
+  'silent',
+  'clipped',
+  'impulsive_interference',
+  'tonal_interference',
+  'noise_like',
+  'low_energy',
+  'marginal_snr',
+  'clean',
+] as const;
 
 async function installSyntheticMicrophone(page: Page): Promise<void> {
   await page.addInitScript(() => {
@@ -160,7 +171,7 @@ test.describe('VoiceShield live browser/API contract', () => {
       expect(typeof win.quality_status.is_clipped).toBe('boolean');
       expect(typeof win.quality_status.is_silent).toBe('boolean');
       expect(typeof win.quality_status.snr_db_estimate).toBe('number');
-      expect(['empty', 'silent', 'clipped', 'low_energy', 'marginal_snr', 'clean']).toContain(
+      expect(ALLOWED_QUALITY_STATUSES).toContain(
         win.quality_status.quality_status
       );
       expect((win.quality_status as Record<string, unknown>).rms_level).toBeUndefined();
@@ -303,7 +314,7 @@ test.describe('VoiceShield live browser/API contract', () => {
     expect(typeof firstLiveWin.quality_status.is_clipped).toBe('boolean');
     expect(typeof firstLiveWin.quality_status.is_silent).toBe('boolean');
     expect(typeof firstLiveWin.quality_status.snr_db_estimate).toBe('number');
-    expect(['empty', 'silent', 'clipped', 'low_energy', 'marginal_snr', 'clean']).toContain(
+    expect(ALLOWED_QUALITY_STATUSES).toContain(
       firstLiveWin.quality_status.quality_status
     );
     expect((firstLiveWin.quality_status as Record<string, unknown>).rms_level).toBeUndefined();
