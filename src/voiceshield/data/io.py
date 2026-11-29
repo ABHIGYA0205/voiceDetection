@@ -68,6 +68,8 @@ def load_manifest(path: str | Path) -> list[ManifestRecord]:
                 try:
                     if parsed_row.get("original_sample_rate") is not None:
                         parsed_row["original_sample_rate"] = int(parsed_row["original_sample_rate"])
+                    if parsed_row.get("original_channels") is not None:
+                        parsed_row["original_channels"] = int(parsed_row["original_channels"])
                     if parsed_row.get("duration") is not None:
                         parsed_row["duration"] = float(parsed_row["duration"])
                     records.append(ManifestRecord.model_validate(parsed_row))

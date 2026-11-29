@@ -46,6 +46,11 @@ class ManifestRecord(BaseModel):
     original_sample_rate: int = Field(
         gt=0, description="Native sampling rate before resampling in Hz."
     )
+    original_channels: int | None = Field(
+        default=None,
+        gt=0,
+        description="Expected native audio channel count when specified in the manifest.",
+    )
     codec_channel_condition: str = Field(
         default="pcm_clean",
         description="Acoustic codec / channel condition (e.g. 'pcm_clean', 'g711_alaw', 'opus_16k').",

@@ -1,65 +1,69 @@
-# Field benchmark
+# Controlled Field Evaluation Protocol
 
-Use the benchmark to measure the shipped checkpoint and candidate warning
-policies on audio that matches actual uploads and calls. The runner evaluates
-consented local WAV or FLAC fixtures against the canonical manifest format.
+`voiceshield.evaluation.field` replays a labeled field manifest through both the offline file evaluator and the 20 ms streaming core (`StreamingSession` with synchronous per-window inference) using shared pre-inference integrity checks and deterministic reporting.
 
-- Include genuine speech and current TTS or voice conversion, using similar
-  recording paths and codec variants for both classes. For codecs such as Opus
-  or G.711, decode the encoded variants to WAV or FLAC and record the original
-  channel condition in the manifest.
-- Use `dev` to select operating thresholds and reserve `test` for final metrics.
-  Keep speakers, source utterances, and derived recordings in one split. Reserve
-  generator families for test and inspect the reported holdout list.
-- Record the audio hash, consent or license reference, generator family, language,
-  codec, and duration. Audio paths can be absolute or relative to the manifest.
-  For an external corpus, follow the
-  [purpose-specific data protocol](scientific_validation_protocol.md) before
-  using it. ASVspoof 5 remains pending in the corpus registry.
+## Usage
+
+Run on a clean git working tree:
 
 ```bash
 uv run python -m voiceshield.evaluation.field \
-  --manifest /path/to/field-manifest.jsonl \
-  --target-fpr 0.01 > /path/to/field-report.json
+  --manifest path/to/manifest.jsonl \
+  --target-fpr 0.01 \
+  --output reports/field_report.json \
+  --trials-output reports/field_trials.jsonl
 ```
 
-The command checks manifest splits, speaker and utterance overlap, duplicate
-checksums, and actual audio hashes. It runs the file pipeline and replays 20 ms
-PCM frames through the streaming core with synchronous inference. Streaming alert
-time is measured on the audio timeline. End-to-end browser latency, network
-jitter, and compute backpressure require a separate transport run.
+### CLI Options
 
-The JSON report gives test recall, false-positive clip rate, false alerts per
-hour of genuine audio, median time to the first alert, and abstention, with
-breakdowns by generator, language, codec, and duration. An alert episode starts
-when a stream enters `HIGH`. Upload warnings are counted once per file and timed
-at the end of the recording. Abstentions count in the recall and false-positive
-denominators. For candidates, abstention means insufficient eligible scores for
-the rule. For the shipped rules, it means no decisive `LOW` or `HIGH` result.
+- `--manifest <path>` (required): CSV or JSONL manifest conforming to `ManifestRecord`. Must contain both `bonafide` and `spoof` trials in `dev` and `test`, explicit splits (`train`/`dev`/`test`), non-empty `consent_licence_ref`, and zero speaker/utterance/checksum leakage across splits.
+- `--config <path>` (optional): VoiceShield YAML configuration.
+- `--target-fpr <float>` (default `0.01`): Maximum candidate bona fide clip FPR cap on `dev`.
+- `--output <path>` (optional): Atomically write deterministic JSON report (temp file in destination parent, `flush`, `fsync`, `os.replace`) and print `Report SHA-256: <sha256>` to stdout. When omitted, the JSON report is printed to stdout and `Report SHA-256: <sha256>` is written to stderr. Do not embed a self-referential report hash inside the JSON payload.
+- `--trials-output <path>` (optional): Atomically write deterministic per-trial JSONL diagnostics (`_write_trials_ledger`).
+- `--allow-dirty`: Override the fail-closed dirty-worktree check for exploratory runs. Marks `"non_final": true` and records a deterministic `"working_tree_patch_sha256"` covering tracked diffs against `HEAD` and sorted untracked files. Without `--allow-dirty`, a dirty working tree exits non-zero before evaluation.
 
-Compare the current file decision to top-two mean pooling with and without
-short-file scoring. Compare the current stream policy to an unsmoothed two-of-three
-rule over consecutive eligible windows. Candidate thresholds are fit on bona
-fide development clips at the requested false-positive budget. The current
-policies use the supplied config. Compare both the measured test recall and
-test false-positive rates. For a 1% target, 100 genuine dev clips permit only
-one false-positive clip. Use substantially more genuine clips to choose and
-assess thresholds with useful precision.
+## Pre-Inference Integrity Checks
 
-`windowing.allow_short_files` is an upload-only opt-in. It checks speech
-duration and audio quality on the original audio before the AASIST-L adapter
-applies its native cyclic padding. The production default requires a complete
-four-second window.
+Before running model inference on any clip, `_verify_trial_audio` enforces fail-closed integrity and stops evaluation cleanly (identifying `sample_id` without exposing filesystem paths):
 
-## Model comparison
+1. Audio file exists and is readable.
+2. Exact SHA-256 match with `record.sha256`.
+3. Valid WAV/FLAC decoding (`load_audio`) with positive finite duration.
+4. Decoded native sample rate equals `record.original_sample_rate`.
+5. Decoded duration matches `record.duration` within a conservative ±20 ms (`0.020` s) tolerance.
+6. When optional `record.original_channels` is set, decoded channel count equals `record.original_channels`. When omitted (`None`), mono and multi-channel manifests remain backward compatible and decoded `channels` is recorded.
 
-Freeze the field manifest before training. Train on an authorized training split
-and apply comparable codec, replay, gain, and noise conditions to both classes.
-Run one experiment with stock AASIST-L, one with a fine-tuned AASIST-L checkpoint,
-and one using a wav2vec 2.0 or XLS-R front end. Repeat each evaluation with the
-same dev and test partitions. A custom AASIST-L checkpoint can be supplied using
-`model.model_id: custom/aasist-l` and `model.checkpoint_path` in a config passed
-with `--config`. A separate architecture can use the same replay runner by
-implementing the existing `BaseDetector` interface. Compare the resulting alert
-rates and recall alongside inference latency. If probability display is needed,
-fit a calibrator on a held-out calibration split and validate it separately.
+## Privacy and Score-Calibration Boundaries
+
+- **Redaction guarantees**: Neither the aggregate JSON report nor `--trials-output` JSONL records audio bytes, `record.path`, absolute host filesystem paths, raw `speaker_id`, or raw `source_utterance_id`. Runtime error messages likewise avoid leaking filesystem paths.
+- **No fabricated certainty on abstentions**: Abstained or non-eligible windows retain `null` scores across both `file_result` and `stream_result`.
+- **Uncalibrated scores**: Every raw score entry in the ledger explicitly declares `"score_is_calibrated": false`. Outputs represent advisory uncalibrated acoustic anomaly scores rather than empirically calibrated probabilities or forensic proof.
+
+## Metrics, Uncertainty Intervals, and Minimum-Evidence Warnings
+
+All labeled clips in the group (including abstained clips) remain in denominators:
+
+- **Confusion counts**: Every policy summary and slice reports `tp`, `fp`, `tn`, `fn`, `detected_spoof`, `missed_spoof`, `genuine_false_positive`, `genuine_non_alert`, `covered`, `abstentions`, and explicit `denominators`.
+- **95% Wilson score intervals (`wilson_ci_95`)**: Reported for `spoof_recall`, `bonafide_clip_fpr`, and `abstention_rate` when denominator `> 0`, avoiding zero-width interval collapse at `0` and `n`.
+- **95% Poisson rate interval (`poisson_rate_ci_95`)**: Exact two-sided Garwood interval (`scipy.stats.chi2.ppf`) for `false_alerts_per_bonafide_hour`, reporting event numerator (`events`), `exposure_hours`, `rate`, and `[lower, upper]`.
+- **Evidence sufficiency (`evidence_sufficiency`)**: Mechanically reports `dev` and `test` class counts, bona fide audio hours, minimum resolvable empirical FPR (`1 / bonafide_trials`), `max_allowed_dev_false_positives` (`floor(dev_bonafide * target_fpr)`), and a mechanical status:
+  - `exploratory`: any split/class count `< 30`
+  - `limited`: any split/class count `< 100`, genuine audio hours `< 1.0`, or `target_fpr` finer than `1 / dev_bonafide`
+  - `sufficient`: all minimum-evidence thresholds satisfied (still advisory and dataset-specific).
+
+## Evaluated Slices
+
+Every policy reports `test_slices` across:
+
+- `generator`, `codec`, `language`, `duration`, `source_dataset`, `replay_condition`
+- `accent_locale` (`"unknown"` when null or blank)
+- `reliability`: deterministic clip-level category (`reliable`, `limited`, or `insufficient`) derived from the path's evaluated window reliability counts
+- `quality_status`: modal window `quality_status` (tie-broken toward higher-severity degradation; pre-normalization waveform quality fallback when 0 windows exist)
+
+Small or single-class slices are never omitted; instead they carry `"limited_evidence": true` and `limited_evidence_reasons` whenever `trials < 30`, `spoof_trials < 10`, or `bonafide_trials < 10`.
+
+## Governance and Interpretation Scope
+
+- **Advisory & dataset-specific**: Field evaluation measurements characterize acoustic detector behavior on the supplied corpus under the recorded software/hardware provenance (`git`, `environment`, `checkpoint`, `config_hash`). They are not clinical, legal, identity, or production release claims.
+- **Dev-only threshold fitting**: Candidate policy thresholds (`file_top_2`, `file_top_2_with_short_files`, `stream_unsmoothed_2_of_3`) are fitted strictly on `dev` bona fide clips. Keep `test` completely untouched until final confirmatory evaluation; do not iterate thresholds or hyperparameters against `test` results.
