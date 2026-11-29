@@ -7,7 +7,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 import pytest
@@ -26,6 +26,7 @@ from voiceshield.config.schema import VoiceShieldConfig, WindowingConfig
 from voiceshield.data.io import save_manifest
 from voiceshield.data.schema import ManifestRecord
 from voiceshield.evaluation import field
+from voiceshield.models.base import DetectorOutput
 from voiceshield.pipeline.file_evaluator import evaluate_audio
 
 
@@ -62,6 +63,7 @@ def test_short_uploads_use_unpadded_audio_for_reliability(
 
 
 def make_manifest(directory: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
     records = []
     for index, (split, label, duration) in enumerate(
         [
@@ -143,6 +145,7 @@ def _make_speech_like_wav(
         )
     ).astype(np.float32)
     data = mono if channels == 1 else np.tile(mono[:, None], (1, channels))
+    path.parent.mkdir(parents=True, exist_ok=True)
     sf.write(path, data, sample_rate)
     return path
 
@@ -239,12 +242,12 @@ def test_candidate_threshold_keeps_ties_below_false_alert_budget() -> None:
 @pytest.mark.parametrize(
     ("case_name", "expected_fragment"),
     [
-        ("sample_rate_mismatch", "Sample rate mismatch for bad-trial"),
-        ("duration_mismatch", "Duration mismatch for bad-trial"),
-        ("channel_mismatch", "Channel count mismatch for bad-trial"),
-        ("hash_mismatch", "Audio SHA-256 mismatch for bad-trial"),
-        ("corrupt_audio", "Audio decoding failed for bad-trial"),
-        ("missing_audio", "Audio file missing or unreadable for bad-trial"),
+        ("sample_rate_mismatch", "Sample rate mismatch for "),
+        ("duration_mismatch", "Duration mismatch for "),
+        ("channel_mismatch", "Channel count mismatch for "),
+        ("hash_mismatch", "Audio SHA-256 mismatch for "),
+        ("corrupt_audio", "Audio decoding failed for "),
+        ("missing_audio", "Audio file missing or unreadable for "),
     ],
 )
 def test_audio_integrity_gates_fail_closed_without_exposing_paths(
@@ -319,7 +322,12 @@ def test_audio_integrity_gates_fail_closed_without_exposing_paths(
     rc = field.main(["--manifest", str(manifest)])
     captured = capsys.readouterr()
     assert rc == 1
-    assert expected_fragment in captured.err
+    manifest_sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    opaque_ref = field.derive_opaque_trial_ref("bad-trial", bad_sha, manifest_sha)
+    assert f"{expected_fragment}{opaque_ref}" in captured.err
+    assert "bad-trial" not in captured.err
+    assert "secret-spk-bad" not in captured.err
+    assert "secret-utt-bad" not in captured.err
     assert str(tmp_path) not in captured.err
     assert bad_wav.name not in captured.err
 
@@ -388,12 +396,13 @@ def test_original_channels_optional_and_explicit_validation(
         ]
     )
     assert rc == 0
+    manifest_sha = hashlib.sha256(manifest_csv.read_bytes()).hexdigest()
     ledger = [json.loads(line) for line in trials_out.read_text(encoding="utf-8").splitlines()]
-    by_id = {row["sample_id"]: row for row in ledger}
-    assert by_id["dev-g"]["channels"] == 1
-    assert by_id["dev-s"]["channels"] == 2
-    assert by_id["test-g"]["channels"] == 2
-    assert by_id["test-s"]["channels"] == 1
+    by_ref = {row["trial_ref"]: row for row in ledger}
+    for rec, expected_channels in zip(records, (1, 2, 2, 1), strict=True):
+        ref = field.derive_opaque_trial_ref(rec.sample_id, rec.sha256, manifest_sha)
+        assert by_ref[ref]["channels"] == expected_channels
+        assert "sample_id" not in by_ref[ref]
 
 
 def test_ledger_privacy_abstained_null_scores_slices_uncertainty_and_determinism(
@@ -638,23 +647,44 @@ def test_ledger_privacy_abstained_null_scores_slices_uncertainty_and_determinism
 
     ledger_rows = [json.loads(line) for line in trials_text.splitlines()]
     assert len(ledger_rows) == 6
-    by_id = {row["sample_id"]: row for row in ledger_rows}
+    manifest_sha = payload["manifest_sha256"]
+    by_ref = {row["trial_ref"]: row for row in ledger_rows}
     for row in ledger_rows:
         assert row["manifest_sha256"] == payload["manifest_sha256"]
         assert row["config_hash"] == payload["config_hash"]
         assert row["source_commit"] == payload["git"]["commit_sha"]
         assert row["checkpoint_sha256"] == payload["environment"]["checkpoint"]["checkpoint_sha256"]
         assert row["score_is_calibrated"] is False
+        assert "sample_id" not in row
         assert "speaker_id" not in row
         assert "source_utterance_id" not in row
         assert "path" not in row
-    assert by_id["test-s-clipped"]["file_result"]["abstained"] is True
-    assert by_id["test-s-clipped"]["file_result"]["origin_verdict_allowed"] is False
-    assert all(s is None for s in by_id["test-s-clipped"]["file_result"]["window_scores"])
-    assert all(s is None for s in by_id["test-s-clipped"]["stream_result"]["window_scores"])
-    assert by_id["test-g-silent"]["file_result"]["abstained"] is True
-    assert all(s is None for s in by_id["test-g-silent"]["file_result"]["window_scores"])
-    assert any(s is not None for s in by_id["test-s-clean"]["file_result"]["window_scores"])
+    for forbidden_id in (
+        "dev-g",
+        "dev-s",
+        "test-g-clean",
+        "test-s-clean",
+        "test-s-clipped",
+        "test-g-silent",
+    ):
+        assert forbidden_id not in trials_text
+    rec_by_id = {rec.sample_id: rec for rec in records}
+    clipped_ref = field.derive_opaque_trial_ref(
+        "test-s-clipped", rec_by_id["test-s-clipped"].sha256, manifest_sha
+    )
+    silent_ref = field.derive_opaque_trial_ref(
+        "test-g-silent", rec_by_id["test-g-silent"].sha256, manifest_sha
+    )
+    clean_spoof_ref = field.derive_opaque_trial_ref(
+        "test-s-clean", rec_by_id["test-s-clean"].sha256, manifest_sha
+    )
+    assert by_ref[clipped_ref]["file_result"]["abstained"] is True
+    assert by_ref[clipped_ref]["file_result"]["origin_verdict_allowed"] is False
+    assert all(s is None for s in by_ref[clipped_ref]["file_result"]["window_scores"])
+    assert all(s is None for s in by_ref[clipped_ref]["stream_result"]["window_scores"])
+    assert by_ref[silent_ref]["file_result"]["abstained"] is True
+    assert all(s is None for s in by_ref[silent_ref]["file_result"]["window_scores"])
+    assert any(s is not None for s in by_ref[clean_spoof_ref]["file_result"]["window_scores"])
 
 
 @pytest.mark.parametrize(
@@ -790,24 +820,30 @@ def test_git_provenance_staged_unstaged_untracked_spaces_ordering_and_no_abs_pat
     full_a = field.collect_git_provenance(allow_dirty=True, repo_path=repo)
     full_b = field.collect_git_provenance(allow_dirty=True, repo_path=repo)
     assert full_a == full_b
-    rel_paths = [entry["relative_path"] for entry in full_a["untracked_files"]]
-    assert rel_paths == sorted(rel_paths)
-    assert rel_paths == [
-        "config override.yaml",
-        "dir with spaces/nested file.py",
-        "src_extra.py",
-    ]
-    assert {entry["relative_path"]: entry["sha256"] for entry in full_a["untracked_files"]} == {
-        "config override.yaml": hashlib.sha256(untracked_cfg.read_bytes()).hexdigest(),
-        "dir with spaces/nested file.py": hashlib.sha256(spaced_file.read_bytes()).hexdigest(),
-        "src_extra.py": hashlib.sha256(untracked_py.read_bytes()).hexdigest(),
+    expected_hashes = {
+        hashlib.sha256(b"PATH\0config override.yaml").hexdigest(): hashlib.sha256(
+            untracked_cfg.read_bytes()
+        ).hexdigest(),
+        hashlib.sha256(b"PATH\0dir with spaces/nested file.py").hexdigest(): hashlib.sha256(
+            spaced_file.read_bytes()
+        ).hexdigest(),
+        hashlib.sha256(b"PATH\0src_extra.py").hexdigest(): hashlib.sha256(
+            untracked_py.read_bytes()
+        ).hexdigest(),
     }
+    assert {entry["path_sha256"]: entry["sha256"] for entry in full_a["untracked_files"]} == (
+        expected_hashes
+    )
+    assert all("relative_path" not in entry for entry in full_a["untracked_files"])
 
     serialized = json.dumps(full_a)
     assert str(repo) not in serialized
     assert str(tmp_path) not in serialized
     assert "SECRET_CONTENT" not in serialized
     assert "threshold: 0.77" not in serialized
+    assert "src_extra.py" not in serialized
+    assert "config override.yaml" not in serialized
+    assert "nested file.py" not in serialized
 
     spaced_file.write_text("# modified spaced python\n", encoding="utf-8")
     full_c = field.collect_git_provenance(allow_dirty=True, repo_path=repo)
@@ -836,11 +872,12 @@ def test_git_provenance_unstaged_only_and_untracked_only(tmp_path: Path) -> None
     assert untracked_only["untracked_dirty"] is True
     assert untracked_only["untracked_files"] == [
         {
-            "relative_path": "extra.yaml",
+            "path_sha256": hashlib.sha256(b"PATH\0extra.yaml").hexdigest(),
             "kind": "file",
             "sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
         }
     ]
+    assert "extra.yaml" not in json.dumps(untracked_only)
     assert untracked_only["working_tree_patch_sha256"] is not None
 
 
@@ -1092,3 +1129,624 @@ def test_mixed_reliable_and_limited_stream_matches_websocket_and_excludes_covere
         assert policy_test["covered_origin_verdict_metrics"]["fn"] == 0
         # Clean test bonafide clip remains covered (FP=1 under default 0.92 spoof score):
         assert policy_test["covered_origin_verdict_metrics"]["covered_bonafide_trials"] == 1
+
+
+def test_output_path_conflicts_and_aliases_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    detector = RecordingDetector(score=0.9)
+    monkeypatch.setattr(field, "AASISTLDetector", lambda **kwargs: detector)
+    monkeypatch.setattr(field, "collect_git_provenance", _clean_git_provenance)
+
+    manifest = make_manifest(tmp_path / "dataset")
+    cfg_file = tmp_path / "custom.yaml"
+    cfg_file.write_text("audio:\n  sample_rate: 16000\n", encoding="utf-8")
+
+    # 1. Identical --output and --trials-output path
+    same_path = tmp_path / "shared.json"
+    assert (
+        field.main(
+            [
+                "--manifest",
+                str(manifest),
+                "--output",
+                str(same_path),
+                "--trials-output",
+                str(same_path),
+            ]
+        )
+        == 1
+    )
+    err = capsys.readouterr().err
+    assert "ERR_OUTPUT_PATH_CONFLICT" in err
+    assert str(tmp_path) not in err
+
+    # 2. Symlink aliases pointing to the same target (even before target exists)
+    sym_report = tmp_path / "report_link.json"
+    sym_trials = tmp_path / "trials_link.jsonl"
+    sym_report.symlink_to(tmp_path / "real_target.out")
+    sym_trials.symlink_to(tmp_path / "real_target.out")
+    assert (
+        field.main(
+            [
+                "--manifest",
+                str(manifest),
+                "--output",
+                str(sym_report),
+                "--trials-output",
+                str(sym_trials),
+            ]
+        )
+        == 1
+    )
+    assert "ERR_OUTPUT_PATH_CONFLICT" in capsys.readouterr().err
+
+    # 3. Hard-link alias between report and trials targets
+    hard_a = tmp_path / "hard_a.json"
+    hard_a.write_text("", encoding="utf-8")
+    hard_b = tmp_path / "hard_b.jsonl"
+    os.link(hard_a, hard_b)
+    assert (
+        field.main(
+            [
+                "--manifest",
+                str(manifest),
+                "--output",
+                str(hard_a),
+                "--trials-output",
+                str(hard_b),
+            ]
+        )
+        == 1
+    )
+    assert "ERR_OUTPUT_PATH_CONFLICT" in capsys.readouterr().err
+
+    # 4. Aliasing manifest, config, or evaluated audio input
+    audio_link = tmp_path / "audio_alias.wav"
+    audio_link.symlink_to(tmp_path / "dataset" / "0.wav")
+    manifest_hard = tmp_path / "manifest_hard.jsonl"
+    os.link(manifest, manifest_hard)
+    for bad_flag, bad_target in (
+        ("--output", manifest_hard),
+        ("--trials-output", cfg_file),
+        ("--output", audio_link),
+        ("--trials-output", tmp_path / "dataset" / "0.wav"),
+    ):
+        assert (
+            field.main(
+                ["--manifest", str(manifest), "--config", str(cfg_file), bad_flag, str(bad_target)]
+            )
+            == 1
+        )
+        assert "ERR_INPUT_OVERWRITE_REFUSED" in capsys.readouterr().err
+
+
+def test_transaction_publication_preserves_prior_pair_on_report_and_ledger_failures(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    detector = RecordingDetector(score=0.9)
+    monkeypatch.setattr(field, "AASISTLDetector", lambda **kwargs: detector)
+    monkeypatch.setattr(field, "collect_git_provenance", _clean_git_provenance)
+
+    manifest = make_manifest(tmp_path / "data_v1")
+    out_dir = tmp_path / "published"
+    report_dest = out_dir / "report.json"
+    trials_dest = out_dir / "trials.jsonl"
+
+    assert (
+        field.main(
+            [
+                "--manifest",
+                str(manifest),
+                "--target-fpr",
+                "0.0",
+                "--output",
+                str(report_dest),
+                "--trials-output",
+                str(trials_dest),
+            ]
+        )
+        == 0
+    )
+    _ = capsys.readouterr()
+    prior_report_bytes = report_dest.read_bytes()
+    prior_trials_bytes = trials_dest.read_bytes()
+    prior_report = json.loads(prior_report_bytes.decode("utf-8"))
+    assert prior_report["trials_ledger"]["written"] is True
+    assert prior_report["trials_ledger"]["sha256"] == hashlib.sha256(prior_trials_bytes).hexdigest()
+    assert prior_report["trials_ledger"]["record_count"] == 4
+
+    # Prepare a distinct valid run (v2) and inject a failure when publishing report_dest.
+    detector_v2 = RecordingDetector(score=0.81)
+    monkeypatch.setattr(field, "AASISTLDetector", lambda **kwargs: detector_v2)
+    real_replace = os.replace
+
+    def fail_on_report_replace(src: str | Path, dst: str | Path) -> None:
+        if Path(dst) == report_dest:
+            raise OSError("injected report publication failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_on_report_replace)
+    assert (
+        field.main(
+            [
+                "--manifest",
+                str(manifest),
+                "--target-fpr",
+                "0.0",
+                "--output",
+                str(report_dest),
+                "--trials-output",
+                str(trials_dest),
+            ]
+        )
+        == 1
+    )
+    assert "ERR_PUBLICATION_FAILED" in capsys.readouterr().err
+    assert report_dest.read_bytes() == prior_report_bytes
+    assert trials_dest.read_bytes() == prior_trials_bytes
+    assert sorted(p.name for p in out_dir.iterdir()) == ["report.json", "trials.jsonl"]
+
+    # Inject a failure on the ledger os.replace (after report_dest replaced) -> rollback restores report!
+    def fail_on_ledger_replace(src: str | Path, dst: str | Path) -> None:
+        if Path(dst) == trials_dest:
+            raise OSError("injected ledger publication failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_on_ledger_replace)
+    assert (
+        field.main(
+            [
+                "--manifest",
+                str(manifest),
+                "--target-fpr",
+                "0.0",
+                "--output",
+                str(report_dest),
+                "--trials-output",
+                str(trials_dest),
+            ]
+        )
+        == 1
+    )
+    _ = capsys.readouterr()
+    assert report_dest.read_bytes() == prior_report_bytes
+    assert trials_dest.read_bytes() == prior_trials_bytes
+    assert sorted(p.name for p in out_dir.iterdir()) == ["report.json", "trials.jsonl"]
+
+
+def test_snapshot_isolation_on_manifest_and_audio_mutations(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dev_g = _make_speech_like_wav(tmp_path / "dev_g.wav", 6.0, f0_hz=160.0)
+    dev_s = _make_speech_like_wav(tmp_path / "dev_s.wav", 6.0, f0_hz=170.0)
+    test_g = _make_speech_like_wav(tmp_path / "test_g.wav", 7.0, f0_hz=180.0)
+    test_s = _make_speech_like_wav(tmp_path / "test_s.wav", 7.0, f0_hz=190.0)
+    records = [
+        _build_record(tmp_path, sample_id="dev-g", audio_path=dev_g, split="dev", label="bonafide"),
+        _build_record(tmp_path, sample_id="dev-s", audio_path=dev_s, split="dev", label="spoof"),
+        _build_record(
+            tmp_path, sample_id="test-g", audio_path=test_g, split="test", label="bonafide"
+        ),
+        _build_record(tmp_path, sample_id="test-s", audio_path=test_s, split="test", label="spoof"),
+    ]
+    manifest = tmp_path / "manifest.jsonl"
+    save_manifest(records, manifest)
+    initial_manifest_bytes = manifest.read_bytes()
+    expected_manifest_sha = hashlib.sha256(initial_manifest_bytes).hexdigest()
+
+    # Overwrite manifest and audio on disk mid-execution; snapshot isolation must keep outputs bound
+    # strictly to the verified initial manifest and per-trial hashed audio snapshots.
+    class MutatingDetector(RecordingDetector):
+        def predict(self, audio: Any) -> DetectorOutput:
+            if self.call_count == 0:
+                manifest.write_text("CORRUPTED AFTER CAPTURE\n", encoding="utf-8")
+                dev_g.write_bytes(b"corrupted mid trial audio bytes")
+                test_s.write_bytes(b"corrupted later audio bytes")
+            return super().predict(audio)
+
+    # Corrupting test_s BEFORE test_s snapshot runs must fail SHA verification!
+    detector_fail = MutatingDetector(score=0.9)
+    monkeypatch.setattr(field, "AASISTLDetector", lambda **kwargs: detector_fail)
+    monkeypatch.setattr(field, "collect_git_provenance", _clean_git_provenance)
+    assert field.main(["--manifest", str(manifest)]) == 1
+    assert "ERR_AUDIO_SHA256_MISMATCH" in capsys.readouterr().err
+
+    # Restore clean manifest and audio; corrupt manifest right after initial capture and corrupt
+    # source audio ONLY while that same trial's file vs stream replay is in progress.
+    manifest.write_bytes(initial_manifest_bytes)
+    _make_speech_like_wav(dev_g, 6.0, f0_hz=160.0)
+    _make_speech_like_wav(test_s, 7.0, f0_hz=190.0)
+    records = [
+        _build_record(tmp_path, sample_id="dev-g", audio_path=dev_g, split="dev", label="bonafide"),
+        _build_record(tmp_path, sample_id="dev-s", audio_path=dev_s, split="dev", label="spoof"),
+        _build_record(
+            tmp_path, sample_id="test-g", audio_path=test_g, split="test", label="bonafide"
+        ),
+        _build_record(tmp_path, sample_id="test-s", audio_path=test_s, split="test", label="spoof"),
+    ]
+    save_manifest(records, manifest)
+    expected_manifest_sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+    orig_load_from_bytes = field._load_manifest_from_bytes
+
+    def corrupt_manifest_after_read(manifest_bytes: bytes, suffix: str) -> list[ManifestRecord]:
+        parsed = orig_load_from_bytes(manifest_bytes, suffix)
+        manifest.write_text("NOT VALID JSONL ANYMORE\n", encoding="utf-8")
+        return parsed
+
+    class InTrialAudioMutator(RecordingDetector):
+        def predict(self, audio: Any) -> DetectorOutput:
+            if self.call_count == 0:
+                dev_g.write_bytes(b"mutated-during-dev-g-replay")
+            return super().predict(audio)
+
+    monkeypatch.setattr(field, "_load_manifest_from_bytes", corrupt_manifest_after_read)
+    monkeypatch.setattr(field, "AASISTLDetector", lambda **kwargs: InTrialAudioMutator(score=0.9))
+    report_out = tmp_path / "snapshot_report.json"
+    assert field.main(["--manifest", str(manifest), "--output", str(report_out)]) == 0
+    report = json.loads(report_out.read_text(encoding="utf-8"))
+    assert report["manifest_sha256"] == expected_manifest_sha
+    assert report["policies"]["file_current"]["test"]["trials"] == 2
+    assert report["policies"]["stream_current"]["test"]["trials"] == 2
+
+
+def test_git_provenance_drift_aborts_publication_and_declared_outputs_allowed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "git_repo"
+    tracked = _init_temp_git_repo(repo)
+    data_dir = tmp_path / "data"
+    manifest = make_manifest(data_dir)
+    out_report = repo / "artifacts" / "report.json"
+    out_ledger = repo / "artifacts" / "trials.jsonl"
+
+    orig_collect = field.collect_git_provenance
+    monkeypatch.setattr(
+        field,
+        "collect_git_provenance",
+        lambda allow_dirty, ignored_paths=None: orig_collect(
+            allow_dirty=allow_dirty, repo_path=repo, ignored_paths=ignored_paths
+        ),
+    )
+
+    # 1. Declared outputs inside a clean git repo must NOT trip git comparison.
+    detector = RecordingDetector(score=0.9)
+    monkeypatch.setattr(field, "AASISTLDetector", lambda **kwargs: detector)
+    assert (
+        field.main(
+            [
+                "--manifest",
+                str(manifest),
+                "--target-fpr",
+                "0.0",
+                "--output",
+                str(out_report),
+                "--trials-output",
+                str(out_ledger),
+            ]
+        )
+        == 0
+    )
+    _ = capsys.readouterr()
+    prior_report = out_report.read_bytes()
+    prior_ledger = out_ledger.read_bytes()
+
+    # Re-running cleanly with declared outputs already present inside repo also passes.
+    assert (
+        field.main(
+            [
+                "--manifest",
+                str(manifest),
+                "--target-fpr",
+                "0.0",
+                "--output",
+                str(out_report),
+                "--trials-output",
+                str(out_ledger),
+            ]
+        )
+        == 0
+    )
+    _ = capsys.readouterr()
+
+    # 2. Mutating tracked source during evaluation aborts publication and preserves prior artifacts.
+    class GitMutatingDetector(RecordingDetector):
+        def predict(self, audio: Any) -> DetectorOutput:
+            if self.call_count == 0:
+                tracked.write_text("MUTATED_DURING_EVAL = True\n", encoding="utf-8")
+            return super().predict(audio)
+
+    monkeypatch.setattr(field, "AASISTLDetector", lambda **kwargs: GitMutatingDetector(score=0.7))
+    assert (
+        field.main(
+            [
+                "--manifest",
+                str(manifest),
+                "--target-fpr",
+                "0.0",
+                "--output",
+                str(out_report),
+                "--trials-output",
+                str(out_ledger),
+            ]
+        )
+        == 1
+    )
+    assert "ERR_GIT_PROVENANCE_DRIFT" in capsys.readouterr().err
+    assert out_report.read_bytes() == prior_report
+    assert out_ledger.read_bytes() == prior_ledger
+
+
+def test_privacy_redaction_across_errors_and_sensitive_identifiers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_collect_git_provenance = field.collect_git_provenance
+    monkeypatch.setattr(field, "collect_git_provenance", _clean_git_provenance)
+
+    # 1. Speaker & utterance cross-split leakage must never print IDs.
+    wav_dir = tmp_path / "secret_audio_dir"
+    a0 = _make_speech_like_wav(wav_dir / "clip0.wav", 6.0, f0_hz=160.0)
+    a1 = _make_speech_like_wav(wav_dir / "clip1.wav", 6.0, f0_hz=170.0)
+    a2 = _make_speech_like_wav(wav_dir / "clip2.wav", 6.0, f0_hz=180.0)
+    a3 = _make_speech_like_wav(wav_dir / "clip3.wav", 6.0, f0_hz=190.0)
+    leaked_records = [
+        _build_record(
+            wav_dir,
+            sample_id="SECRET-SPK-SHARED",
+            audio_path=a0,
+            split="dev",
+            label="bonafide",
+            speaker_id="SECRET-SPK-SHARED",
+            source_utterance_id="SECRET-UTT-SHARED",
+        ),
+        _build_record(
+            wav_dir,
+            sample_id="dev-s",
+            audio_path=a1,
+            split="dev",
+            label="spoof",
+            speaker_id="dev-spk-2",
+        ),
+        _build_record(
+            wav_dir,
+            sample_id="/private/host/voice.wav",
+            audio_path=a2,
+            split="test",
+            label="bonafide",
+            speaker_id="SECRET-SPK-SHARED",
+            source_utterance_id="SECRET-UTT-SHARED",
+        ),
+        _build_record(
+            wav_dir,
+            sample_id="test-s",
+            audio_path=a3,
+            split="test",
+            label="spoof",
+            speaker_id="test-spk-2",
+        ),
+    ]
+    leaked_manifest = tmp_path / "secret_manifest_dir" / "leaked.jsonl"
+    save_manifest(leaked_records, leaked_manifest)
+    assert field.main(["--manifest", str(leaked_manifest)]) == 1
+    captured = capsys.readouterr()
+    assert "ERR_MANIFEST_LEAKAGE" in captured.err
+    assert "speaker_overlap_counts={'dev_vs_test': 1}" in captured.err
+    assert "utterance_overlap_counts={'dev_vs_test': 1}" in captured.err
+    for secret in (
+        "SECRET-SPK-SHARED",
+        "SECRET-UTT-SHARED",
+        "/private/host/voice.wav",
+        "secret_manifest_dir",
+        str(tmp_path),
+    ):
+        assert secret not in captured.err
+
+    # 2. Missing manifest, malformed manifest, bad config, and missing checkpoint never leak paths.
+    missing_manifest = tmp_path / "secret_missing_dir" / "missing.jsonl"
+    assert field.main(["--manifest", str(missing_manifest)]) == 1
+    err = capsys.readouterr().err
+    assert "ERR_MANIFEST_READ" in err
+    assert "secret_missing_dir" not in err
+
+    malformed = tmp_path / "secret_bad_manifest_dir" / "bad.jsonl"
+    malformed.parent.mkdir(parents=True, exist_ok=True)
+    malformed.write_text('{"not": "valid"}\n', encoding="utf-8")
+    assert field.main(["--manifest", str(malformed)]) == 1
+    err = capsys.readouterr().err
+    assert "ERR_MANIFEST_INVALID" in err
+    assert "vs_manifest_" not in err
+    assert "secret_bad_manifest_dir" not in err
+
+    clean_manifest = make_manifest(tmp_path / "clean_manifest")
+    bad_cfg = tmp_path / "secret_cfg_dir" / "missing.yaml"
+    assert field.main(["--manifest", str(clean_manifest), "--config", str(bad_cfg)]) == 1
+    err = capsys.readouterr().err
+    assert "ERR_CONFIG_LOAD" in err
+    assert "secret_cfg_dir" not in err
+
+    ckpt_cfg = tmp_path / "secret_ckpt_cfg.yaml"
+    ckpt_cfg.write_text(
+        f"model:\n  model_id: clovaai/aasist-l\n  checkpoint_path: {tmp_path}/secret_weights/AASIST-L.pth\n",
+        encoding="utf-8",
+    )
+    assert field.main(["--manifest", str(clean_manifest), "--config", str(ckpt_cfg)]) == 1
+    err = capsys.readouterr().err
+    assert "ERR_MODEL_INIT" in err
+    assert "secret_weights" not in err
+    assert str(tmp_path) not in err
+
+    # 3. sample_id aliasing speaker_id / utterance / path + sensitive untracked filename + temp paths.
+    repo = tmp_path / "privacy_repo"
+    _init_temp_git_repo(repo)
+    (repo / "SENSITIVE_PERSON_NAME.py").write_text("# private\n", encoding="utf-8")
+    monkeypatch.setattr(
+        field,
+        "collect_git_provenance",
+        lambda allow_dirty, ignored_paths=None: real_collect_git_provenance(
+            allow_dirty=allow_dirty, repo_path=repo, ignored_paths=ignored_paths
+        ),
+    )
+    monkeypatch.setattr(field, "AASISTLDetector", lambda **kwargs: RecordingDetector(score=0.9))
+
+    priv_dir = tmp_path / "priv_run"
+    p0 = _make_speech_like_wav(priv_dir / "p0.wav", 6.0, f0_hz=160.0)
+    p1 = _make_speech_like_wav(priv_dir / "p1.wav", 6.0, f0_hz=170.0)
+    p2 = _make_speech_like_wav(priv_dir / "p2.wav", 7.0, f0_hz=180.0)
+    p3 = _make_speech_like_wav(priv_dir / "p3.wav", 7.0, f0_hz=190.0)
+    priv_records = [
+        _build_record(
+            priv_dir,
+            sample_id="SECRET_SPK_ALIAS",
+            audio_path=p0,
+            split="dev",
+            label="bonafide",
+            speaker_id="SECRET_SPK_ALIAS",
+            source_utterance_id="SECRET_UTT_0",
+        ),
+        _build_record(
+            priv_dir,
+            sample_id="SECRET_UTT_ALIAS",
+            audio_path=p1,
+            split="dev",
+            label="spoof",
+            generator_family="tts-dev",
+            speaker_id="spk-p1",
+            source_utterance_id="SECRET_UTT_ALIAS",
+        ),
+        _build_record(
+            priv_dir,
+            sample_id="/Users/private/person_clip.wav",
+            audio_path=p2,
+            split="test",
+            label="bonafide",
+            speaker_id="spk-p2",
+            source_utterance_id="utt-p2",
+        ),
+        _build_record(
+            priv_dir,
+            sample_id="test-p3",
+            audio_path=p3,
+            split="test",
+            label="spoof",
+            speaker_id="spk-p3",
+            source_utterance_id="utt-p3",
+        ),
+    ]
+    priv_manifest = priv_dir / "manifest.jsonl"
+    save_manifest(priv_records, priv_manifest)
+    out_r = priv_dir / "report.json"
+    out_l = priv_dir / "trials.jsonl"
+    assert (
+        field.main(
+            [
+                "--manifest",
+                str(priv_manifest),
+                "--allow-dirty",
+                "--output",
+                str(out_r),
+                "--trials-output",
+                str(out_l),
+            ]
+        )
+        == 0
+    )
+    out_caps = capsys.readouterr()
+    combined_artifacts = (
+        out_r.read_text(encoding="utf-8")
+        + out_l.read_text(encoding="utf-8")
+        + out_caps.out
+        + out_caps.err
+    )
+    for secret in (
+        "SECRET_SPK_ALIAS",
+        "SECRET_UTT_ALIAS",
+        "/Users/private/person_clip.wav",
+        "SENSITIVE_PERSON_NAME.py",
+        "vs_trial_",
+        "vs_manifest_",
+        str(tmp_path),
+    ):
+        assert secret not in combined_artifacts
+
+
+def test_non_utf8_byte_filenames_lossless_unit_and_fs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Deterministic lossless byte-sorting and hashing unit test (runs on all POSIX hosts).
+    raw_dir = tmp_path / "lossless_root"
+    raw_dir.mkdir()
+    byte_names = [b"mod_\xff_a.py", b"mod_\xfe_b.py"]
+    content_map: dict[bytes, bytes] = {
+        os.path.join(os.fsencode(raw_dir), byte_names[0]): b"print('first')\n",
+        os.path.join(os.fsencode(raw_dir), byte_names[1]): b"print('second')\n",
+    }
+
+    def fake_run_git(args: list[str], cwd: Path, code: str, msg: str) -> bytes:
+        if args == ["diff", "--binary", "--cached", "HEAD"]:
+            return b""
+        if args == ["diff", "--binary"]:
+            return b""
+        if args == ["ls-files", "--others", "--exclude-standard", "-z"]:
+            return b"\0".join(byte_names) + b"\0"
+        raise AssertionError(args)
+
+    monkeypatch.setattr(field, "_run_git_bytes", fake_run_git)
+    monkeypatch.setattr(os.path, "islink", lambda p: False)
+    monkeypatch.setattr(os.path, "isfile", lambda p: p in content_map)
+
+    import io
+
+    real_open = open
+
+    def fake_open(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if isinstance(file, bytes) and file in content_map and mode == "rb":
+            return io.BytesIO(content_map[file])
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", fake_open)
+    first = field._collect_dirty_tree_details(raw_dir)
+    assert [e["path_sha256"] for e in first["untracked_files"]] == [
+        hashlib.sha256(b"PATH\0" + b"mod_\xfe_b.py").hexdigest(),
+        hashlib.sha256(b"PATH\0" + b"mod_\xff_a.py").hexdigest(),
+    ]
+
+    # Changing either byte-named file updates both untracked_files_sha256 and working_tree_patch_sha256.
+    content_map[os.path.join(os.fsencode(raw_dir), byte_names[0])] = b"print('changed-first')\n"
+    second = field._collect_dirty_tree_details(raw_dir)
+    assert second["untracked_files_sha256"] != first["untracked_files_sha256"]
+    assert second["working_tree_patch_sha256"] != first["working_tree_patch_sha256"]
+
+    content_map[os.path.join(os.fsencode(raw_dir), byte_names[1])] = b"print('changed-second')\n"
+    third = field._collect_dirty_tree_details(raw_dir)
+    assert third["untracked_files_sha256"] != second["untracked_files_sha256"]
+    assert third["working_tree_patch_sha256"] != second["working_tree_patch_sha256"]
+
+
+def test_non_utf8_byte_filenames_real_filesystem(tmp_path: Path) -> None:
+    # Real filesystem test when the host filesystem allows raw invalid-UTF-8 byte filenames.
+    fs_repo = tmp_path / "byte_fs_repo"
+    _init_temp_git_repo(fs_repo)
+    fs_root_bytes = os.fsencode(fs_repo)
+    f1 = os.path.join(fs_root_bytes, b"bad_\xff_1.py")
+    f2 = os.path.join(fs_root_bytes, b"bad_\xfe_2.py")
+    try:
+        with open(f1, "wb") as handle:
+            handle.write(b"a = 1\n")
+        with open(f2, "wb") as handle:
+            handle.write(b"b = 2\n")
+    except OSError:
+        pytest.skip("Host filesystem does not support raw non-UTF-8 byte filenames.")
+
+    base_prov = field.collect_git_provenance(allow_dirty=True, repo_path=fs_repo)
+    with open(f1, "wb") as handle:
+        handle.write(b"a = 10\n")
+    changed_1 = field.collect_git_provenance(allow_dirty=True, repo_path=fs_repo)
+    assert changed_1["untracked_files_sha256"] != base_prov["untracked_files_sha256"]
+    assert changed_1["working_tree_patch_sha256"] != base_prov["working_tree_patch_sha256"]
+
+    with open(f2, "wb") as handle:
+        handle.write(b"b = 20\n")
+    changed_2 = field.collect_git_provenance(allow_dirty=True, repo_path=fs_repo)
+    assert changed_2["untracked_files_sha256"] != changed_1["untracked_files_sha256"]
+    assert changed_2["working_tree_patch_sha256"] != changed_1["working_tree_patch_sha256"]

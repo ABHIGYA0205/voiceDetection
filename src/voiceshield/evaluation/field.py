@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -29,7 +30,7 @@ from voiceshield.config.loader import ConfigError, load_config
 from voiceshield.config.schema import VoiceShieldConfig
 from voiceshield.core.device import resolve_device_status
 from voiceshield.data.io import ManifestIOError, load_manifest
-from voiceshield.data.leakage import check_leakage
+from voiceshield.data.leakage import LeakageReport, check_leakage
 from voiceshield.data.schema import ManifestRecord
 from voiceshield.dsp.exceptions import AudioPreprocessingError
 from voiceshield.dsp.preprocessor import load_audio
@@ -115,6 +116,26 @@ class PathOutcome:
     window_scores: tuple[float | None, ...]
 
 
+class _FieldError(ValueError):
+    """Privacy-safe domain error carrying a stable error code and no host paths."""
+
+    def __init__(self, code: str, message: str) -> None:
+        self.code = code
+        super().__init__(f"{message} [{code}]")
+
+
+def derive_opaque_trial_ref(
+    sample_id: str,
+    audio_sha256: str,
+    manifest_sha256: str = "",
+) -> str:
+    """Derive a deterministic, non-reversible opaque trial identifier for ledger joins."""
+    digest = hashlib.sha256(
+        f"voiceshield-trial-ref:v1\0{manifest_sha256}\0{sample_id}\0{audio_sha256}".encode()
+    ).hexdigest()
+    return f"trial-{digest[:24]}"
+
+
 @dataclass(frozen=True)
 class Trial:
     record: ManifestRecord
@@ -126,6 +147,7 @@ class Trial:
     stream_candidates: tuple[tuple[float, float], ...]
     sample_rate: int = 16000
     channels: int = 1
+    trial_ref: str = ""
     file_outcome: PathOutcome | None = None
     short_file_outcome: PathOutcome | None = None
     stream_outcome: PathOutcome | None = None
@@ -278,7 +300,10 @@ def _replay_stream(
                     score(window)
     except (OSError, sf.LibsndfileError, AudioPreprocessingError, ValueError, RuntimeError) as exc:
         label = sample_id or "trial"
-        raise ValueError(f"Streaming replay failed for {label}: {type(exc).__name__}") from exc
+        raise _FieldError(
+            "ERR_STREAM_REPLAY",
+            f"Streaming replay failed for {label} ({type(exc).__name__}).",
+        ) from exc
 
     windows, abstentions = session.finalize()
     for abstention in abstentions:
@@ -372,35 +397,44 @@ def stream_decisions(
     return decisions
 
 
-def _verify_trial_audio(
+def _snapshot_and_verify_audio(
     record: ManifestRecord,
-    path: Path,
+    source_path: Path,
+    snapshot_path: Path,
     config: VoiceShieldConfig,
+    trial_ref: str,
 ) -> VerifiedAudio:
-    """Verify hash, decoding, sample rate, duration, and channels before inference."""
-    if not path.is_file():
-        raise ValueError(f"Audio file missing or unreadable for {record.sample_id}.")
+    """Create a private trial snapshot while hashing, then verify audio metadata before inference."""
+    if not source_path.is_file():
+        raise _FieldError("ERR_AUDIO_MISSING", f"Audio file missing or unreadable for {trial_ref}.")
 
+    hasher = hashlib.sha256()
     try:
-        with path.open("rb") as source:
-            digest = hashlib.file_digest(source, "sha256").hexdigest()
+        with source_path.open("rb") as src, snapshot_path.open("wb") as dst:
+            for chunk in iter(lambda: src.read(65536), b""):
+                hasher.update(chunk)
+                dst.write(chunk)
+            dst.flush()
     except OSError as exc:
-        raise ValueError(
-            f"Audio file read failed for {record.sample_id}: {type(exc).__name__}"
+        raise _FieldError(
+            "ERR_AUDIO_READ",
+            f"Audio file read failed for {trial_ref} ({type(exc).__name__}).",
         ) from exc
 
+    digest = hasher.hexdigest()
     if digest != record.sha256:
-        raise ValueError(f"Audio SHA-256 mismatch for {record.sample_id}.")
+        raise _FieldError("ERR_AUDIO_SHA256_MISMATCH", f"Audio SHA-256 mismatch for {trial_ref}.")
 
     try:
         preprocessed = load_audio(
-            path,
+            snapshot_path,
             target_sr=config.audio.sample_rate,
             normalize=False,
         )
     except (AudioPreprocessingError, OSError, sf.LibsndfileError, ValueError, RuntimeError) as exc:
-        raise ValueError(
-            f"Audio decoding failed for {record.sample_id}: {type(exc).__name__}"
+        raise _FieldError(
+            "ERR_AUDIO_DECODE",
+            f"Audio decoding failed for {trial_ref} ({type(exc).__name__}).",
         ) from exc
 
     metadata = preprocessed.metadata
@@ -409,22 +443,25 @@ def _verify_trial_audio(
     actual_channels = int(metadata.original_channels)
 
     if not math.isfinite(actual_duration) or actual_duration <= 0.0:
-        raise ValueError(f"Invalid decoded audio duration for {record.sample_id}.")
+        raise _FieldError("ERR_AUDIO_DURATION", f"Invalid decoded audio duration for {trial_ref}.")
     if actual_sr != record.original_sample_rate:
-        raise ValueError(
-            f"Sample rate mismatch for {record.sample_id}: "
-            f"manifest={record.original_sample_rate}, decoded={actual_sr}."
+        raise _FieldError(
+            "ERR_AUDIO_SAMPLE_RATE",
+            f"Sample rate mismatch for {trial_ref}: "
+            f"manifest={record.original_sample_rate}, decoded={actual_sr}.",
         )
     if abs(actual_duration - record.duration) > DURATION_TOLERANCE_SECONDS:
-        raise ValueError(
-            f"Duration mismatch for {record.sample_id}: "
+        raise _FieldError(
+            "ERR_AUDIO_DURATION",
+            f"Duration mismatch for {trial_ref}: "
             f"manifest={record.duration:.6f}s, decoded={actual_duration:.6f}s "
-            f"(tolerance={DURATION_TOLERANCE_SECONDS:.3f}s)."
+            f"(tolerance={DURATION_TOLERANCE_SECONDS:.3f}s).",
         )
     if record.original_channels is not None and actual_channels != record.original_channels:
-        raise ValueError(
-            f"Channel count mismatch for {record.sample_id}: "
-            f"manifest={record.original_channels}, decoded={actual_channels}."
+        raise _FieldError(
+            "ERR_AUDIO_CHANNELS",
+            f"Channel count mismatch for {trial_ref}: "
+            f"manifest={record.original_channels}, decoded={actual_channels}.",
         )
 
     vad = EnergyVAD(energy_threshold=config.windowing.energy_threshold)
@@ -450,82 +487,106 @@ def replay_trial(
     detector: BaseDetector,
     config: VoiceShieldConfig,
     short_config: VoiceShieldConfig,
+    *,
+    manifest_sha256: str = "",
 ) -> Trial:
-    """Verify integrity and evaluate the configured file and streaming modes."""
-    verified = _verify_trial_audio(record, path, config)
-
-    try:
-        file = evaluate_audio(path, detector, config, file_name=record.sample_id)
-    except (AudioPreprocessingError, OSError, ValueError, RuntimeError) as exc:
-        raise ValueError(
-            f"Upload evaluation failed for {record.sample_id}: {type(exc).__name__}"
-        ) from exc
-
-    if file.status == "error":
-        raise ValueError(f"Upload failed for {record.sample_id}: {file.error_message}")
-
-    seconds = verified.duration_seconds
-    alerted = bool(
-        file.quality_origin_verdict_allowed and file.final_decision_state == DecisionState.HIGH
+    """Snapshot and verify audio bytes, then evaluate file and streaming modes on the snapshot."""
+    trial_ref = derive_opaque_trial_ref(record.sample_id, record.sha256, manifest_sha256)
+    safe_suffix = (
+        path.suffix.lower() if path.suffix.isalnum() or path.suffix.startswith(".") else ""
     )
-    file_observation = Observation(
-        covered=bool(
-            file.quality_origin_verdict_allowed
-            and file.final_decision_state in (DecisionState.LOW, DecisionState.HIGH)
-        ),
-        alert_times=(seconds,) if alerted else (),
-    )
-    file_outcome = _summarize_file_outcome(file, file_observation, verified)
+    if safe_suffix and not safe_suffix[1:].isalnum():
+        safe_suffix = ".audio"
 
-    candidate_file = file
-    short_file_outcome = file_outcome
-    if not file.windows and seconds < config.windowing.window_seconds:
+    with tempfile.TemporaryDirectory(prefix="vs_trial_") as tmp_dir:
+        snapshot_path = Path(tmp_dir) / f"trial{safe_suffix}"
+        verified = _snapshot_and_verify_audio(record, path, snapshot_path, config, trial_ref)
+
         try:
-            candidate_file = evaluate_audio(
-                path, detector, short_config, file_name=record.sample_id
-            )
+            file = evaluate_audio(snapshot_path, detector, config, file_name=trial_ref)
         except (AudioPreprocessingError, OSError, ValueError, RuntimeError) as exc:
-            raise ValueError(
-                f"Short-file upload evaluation failed for {record.sample_id}: {type(exc).__name__}"
+            raise _FieldError(
+                "ERR_FILE_EVAL",
+                f"Upload evaluation failed for {trial_ref} ({type(exc).__name__}).",
             ) from exc
-        if candidate_file.status == "error":
-            raise ValueError(
-                f"Short-file upload failed for {record.sample_id}: {candidate_file.error_message}"
+
+        if file.status == "error":
+            err_code = file.error_code or "evaluation_error"
+            raise _FieldError(
+                "ERR_FILE_EVAL",
+                f"Upload evaluation failed for {trial_ref} ({err_code}).",
             )
-        short_obs = Observation(
-            covered=bool(
-                candidate_file.quality_origin_verdict_allowed
-                and candidate_file.final_decision_state in (DecisionState.LOW, DecisionState.HIGH)
-            ),
-            alert_times=(seconds,)
-            if (
-                candidate_file.quality_origin_verdict_allowed
-                and candidate_file.final_decision_state == DecisionState.HIGH
-            )
-            else (),
+
+        seconds = verified.duration_seconds
+        alerted = bool(
+            file.quality_origin_verdict_allowed and file.final_decision_state == DecisionState.HIGH
         )
-        short_file_outcome = _summarize_file_outcome(candidate_file, short_obs, verified)
+        file_observation = Observation(
+            covered=bool(
+                file.quality_origin_verdict_allowed
+                and file.final_decision_state in (DecisionState.LOW, DecisionState.HIGH)
+            ),
+            alert_times=(seconds,) if alerted else (),
+        )
+        file_outcome = _summarize_file_outcome(file, file_observation, verified)
 
-    file_candidates: tuple[tuple[float, float], ...] = ()
-    if candidate_file.status == "success":
-        top = sorted(
-            (w.synthetic_score for w in candidate_file.windows if w.synthetic_score is not None),
-            reverse=True,
-        )[:2]
-        if top:
-            file_candidates = ((sum(top) / len(top), seconds),)
+        candidate_file = file
+        short_file_outcome = file_outcome
+        if not file.windows and seconds < config.windowing.window_seconds:
+            try:
+                candidate_file = evaluate_audio(
+                    snapshot_path, detector, short_config, file_name=trial_ref
+                )
+            except (AudioPreprocessingError, OSError, ValueError, RuntimeError) as exc:
+                raise _FieldError(
+                    "ERR_SHORT_FILE_EVAL",
+                    f"Short-file evaluation failed for {trial_ref} ({type(exc).__name__}).",
+                ) from exc
+            if candidate_file.status == "error":
+                err_code = candidate_file.error_code or "evaluation_error"
+                raise _FieldError(
+                    "ERR_SHORT_FILE_EVAL",
+                    f"Short-file evaluation failed for {trial_ref} ({err_code}).",
+                )
+            short_obs = Observation(
+                covered=bool(
+                    candidate_file.quality_origin_verdict_allowed
+                    and candidate_file.final_decision_state
+                    in (DecisionState.LOW, DecisionState.HIGH)
+                ),
+                alert_times=(seconds,)
+                if (
+                    candidate_file.quality_origin_verdict_allowed
+                    and candidate_file.final_decision_state == DecisionState.HIGH
+                )
+                else (),
+            )
+            short_file_outcome = _summarize_file_outcome(candidate_file, short_obs, verified)
 
-    stream, stream_outcome = _replay_stream(
-        path,
-        detector,
-        config,
-        verified=verified,
-        sample_id=record.sample_id,
-    )
-    stream_observation = Observation(
-        covered=stream_outcome.covered,
-        alert_times=stream_outcome.alert_times,
-    )
+        file_candidates: tuple[tuple[float, float], ...] = ()
+        if candidate_file.status == "success":
+            top = sorted(
+                (
+                    w.synthetic_score
+                    for w in candidate_file.windows
+                    if w.synthetic_score is not None
+                ),
+                reverse=True,
+            )[:2]
+            if top:
+                file_candidates = ((sum(top) / len(top), seconds),)
+
+        stream, stream_outcome = _replay_stream(
+            snapshot_path,
+            detector,
+            config,
+            verified=verified,
+            sample_id=trial_ref,
+        )
+        stream_observation = Observation(
+            covered=stream_outcome.covered,
+            alert_times=stream_outcome.alert_times,
+        )
 
     recent: list[float] = []
     previous_index = -1
@@ -553,6 +614,7 @@ def replay_trial(
         stream_candidates=tuple(candidate_stream),
         sample_rate=verified.sample_rate,
         channels=verified.channels,
+        trial_ref=trial_ref,
         file_outcome=file_outcome,
         short_file_outcome=short_file_outcome,
         stream_outcome=stream_outcome,
@@ -1055,14 +1117,19 @@ def build_trial_ledger_entry(
     source_commit: str | None = None,
     checkpoint_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Serialize one privacy-safe per-trial record without paths, speaker IDs, or audio bytes."""
+    """Serialize one privacy-safe per-trial record without raw IDs, paths, or audio bytes."""
     record = trial.record
+    trial_ref = trial.trial_ref or derive_opaque_trial_ref(
+        record.sample_id,
+        record.sha256,
+        manifest_sha256 or "",
+    )
     return {
         "manifest_sha256": manifest_sha256,
         "config_hash": config_hash,
         "source_commit": source_commit,
         "checkpoint_sha256": checkpoint_sha256,
-        "sample_id": record.sample_id,
+        "trial_ref": trial_ref,
         "label": record.label,
         "split": record.split,
         "source_dataset": record.source_dataset,
@@ -1082,8 +1149,62 @@ def build_trial_ledger_entry(
     }
 
 
-def _atomic_write_text(dest: Path, content: str) -> None:
-    """Write text atomically to dest using flush, fsync, and os.replace."""
+def _canonical_path(path: Path) -> Path:
+    """Resolve symlinks deterministically even when trailing files do not exist yet."""
+    return Path(os.path.realpath(path))
+
+
+def _paths_alias(first: Path, second: Path) -> bool:
+    """Detect direct, symlink, or hard-link path aliases safely."""
+    if _canonical_path(first) == _canonical_path(second):
+        return True
+    try:
+        if first.exists() and second.exists():
+            return os.path.samefile(first, second)
+    except OSError:
+        return False
+    return False
+
+
+def _validate_output_paths(
+    report_dest: Path | None,
+    trials_dest: Path | None,
+    protected_paths: list[Path],
+) -> None:
+    """Fail closed when output destinations alias each other or any input artifact."""
+    if report_dest is not None and trials_dest is not None:
+        if _paths_alias(report_dest, trials_dest):
+            raise _FieldError(
+                "ERR_OUTPUT_PATH_CONFLICT",
+                "Refusing evaluation: --output and --trials-output resolve to the same target.",
+            )
+    for label, dest in (("--output", report_dest), ("--trials-output", trials_dest)):
+        if dest is None:
+            continue
+        for protected in protected_paths:
+            if _paths_alias(dest, protected):
+                raise _FieldError(
+                    "ERR_INPUT_OVERWRITE_REFUSED",
+                    f"Refusing evaluation: {label} aliases an input, config, or model artifact.",
+                )
+
+
+def _fsync_dir(directory: Path) -> None:
+    """Fsync parent directory where supported by the host OS/filesystem."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _stage_text(dest: Path, content: str, *, role: str) -> Path:
+    """Write staged content to a private temp file in dest.parent, flush, and fsync."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
     try:
@@ -1091,7 +1212,7 @@ def _atomic_write_text(dest: Path, content: str) -> None:
             mode="w",
             encoding="utf-8",
             dir=dest.parent,
-            prefix=f".{dest.name}.",
+            prefix=f".{dest.name}.{role}-",
             suffix=".tmp",
             delete=False,
         ) as handle:
@@ -1099,23 +1220,60 @@ def _atomic_write_text(dest: Path, content: str) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_path, dest)
+        return tmp_path
     except BaseException:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
         raise
 
 
-def _write_trials_ledger(
+def _stage_existing_backup(dest: Path) -> Path | None:
+    """Stage an fsynced backup copy of an existing destination file for rollback safety."""
+    if not dest.exists():
+        return None
+    tmp_path: Path | None = None
+    try:
+        data = dest.read_bytes()
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=dest.parent,
+            prefix=f".{dest.name}.backup-",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return tmp_path
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(dest: Path, content: str) -> None:
+    """Write text atomically to dest using flush, fsync, directory fsync, and os.replace."""
+    tmp_path: Path | None = None
+    try:
+        tmp_path = _stage_text(dest, content, role="atomic")
+        os.replace(tmp_path, dest)
+        tmp_path = None
+        _fsync_dir(dest.parent)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _format_trials_ledger_payload(
     trials: list[Trial],
-    dest: Path,
     *,
     manifest_sha256: str,
     config_hash: str,
     source_commit: str,
     checkpoint_sha256: str | None,
-) -> tuple[str, int]:
-    """Write deterministic privacy-safe per-trial JSONL ledger and return (sha256, record_count)."""
+) -> tuple[str, str, int]:
+    """Serialize deterministic JSONL ledger payload and return (payload, sha256, record_count)."""
     lines = [
         json.dumps(
             build_trial_ledger_entry(
@@ -1131,12 +1289,95 @@ def _write_trials_ledger(
         for trial in trials
     ]
     payload = ("\n".join(lines) + "\n") if lines else ""
-    _atomic_write_text(dest, payload)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest(), len(trials)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return payload, digest, len(trials)
 
 
-def _run_git_bytes(args: list[str], cwd: Path, error_message: str) -> bytes:
-    """Execute a git command returning raw stdout bytes, raising ValueError on failure."""
+def _publish_outputs_transactionally(
+    *,
+    report_dest: Path | None,
+    trials_dest: Path | None,
+    ledger_payload: str | None,
+    expected_ledger_sha256: str | None,
+    build_report_text: Callable[[], str],
+    verify_git_before_commit: Callable[[list[Path]], None],
+) -> tuple[str, str]:
+    """Stage outputs, re-verify provenance, commit report+ledger safely, and verify ledger hash.
+
+    Returns (report_text, report_sha256). Any failure publishing the report leaves any
+    pre-existing report/ledger pair intact and cleans up unpublished staged temp files.
+    """
+    staged_trials: Path | None = None
+    staged_report: Path | None = None
+    backup_report: Path | None = None
+    report_committed = False
+    try:
+        temp_paths: list[Path] = []
+        if trials_dest is not None and ledger_payload is not None:
+            staged_trials = _stage_text(trials_dest, ledger_payload, role="staged")
+            temp_paths.append(staged_trials)
+
+        report_text = build_report_text()
+        report_sha256 = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
+
+        if report_dest is not None:
+            staged_report = _stage_text(report_dest, report_text, role="staged")
+            temp_paths.append(staged_report)
+            backup_report = _stage_existing_backup(report_dest)
+            if backup_report is not None:
+                temp_paths.append(backup_report)
+
+        verify_git_before_commit(temp_paths)
+
+        # Explicit commit point: commit report first when both targets exist so any failure
+        # replacing report_dest leaves an existing (report_dest, trials_dest) pair untouched.
+        # If trials_dest replacement subsequently fails, rollback restores backup_report.
+        if report_dest is not None and staged_report is not None:
+            os.replace(staged_report, report_dest)
+            staged_report = None
+            report_committed = True
+
+        if trials_dest is not None and staged_trials is not None:
+            os.replace(staged_trials, trials_dest)
+            staged_trials = None
+
+        if report_dest is not None:
+            _fsync_dir(report_dest.parent)
+        if trials_dest is not None:
+            _fsync_dir(trials_dest.parent)
+
+        if trials_dest is not None and expected_ledger_sha256 is not None:
+            if not trials_dest.is_file():
+                raise _FieldError(
+                    "ERR_LEDGER_MISSING_POST_COMMIT",
+                    "Trials ledger missing after publication commit.",
+                )
+            committed_sha = hashlib.sha256(trials_dest.read_bytes()).hexdigest()
+            if committed_sha != expected_ledger_sha256:
+                raise _FieldError(
+                    "ERR_LEDGER_HASH_MISMATCH_POST_COMMIT",
+                    "Committed trials ledger SHA-256 verification failed.",
+                )
+        return report_text, report_sha256
+    except BaseException:
+        if report_committed and report_dest is not None:
+            try:
+                if backup_report is not None and backup_report.exists():
+                    os.replace(backup_report, report_dest)
+                    backup_report = None
+                else:
+                    report_dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+    finally:
+        for tmp in (staged_trials, staged_report, backup_report):
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
+
+
+def _run_git_bytes(args: list[str], cwd: Path, code: str, error_message: str) -> bytes:
+    """Execute a git command returning raw stdout bytes, raising _FieldError on failure."""
     res = subprocess.run(
         ["git", *args],
         cwd=cwd,
@@ -1145,52 +1386,95 @@ def _run_git_bytes(args: list[str], cwd: Path, error_message: str) -> bytes:
         timeout=15.0,
     )
     if res.returncode != 0:
-        raise ValueError(error_message)
+        raise _FieldError(code, error_message)
     return res.stdout
 
 
-def _collect_dirty_tree_details(repo_root: Path) -> dict[str, Any]:
-    """Compute separate deterministic hashes for staged diffs, unstaged diffs, and untracked files."""
+def _to_repo_relative_bytes(repo_root: Path, candidate: Path) -> bytes | None:
+    """Return raw git-style POSIX relative path bytes if candidate resides under repo_root."""
+    repo_real = os.path.realpath(os.fsencode(repo_root))
+    cand_real = os.path.realpath(os.fsencode(candidate))
+    prefix = repo_real.rstrip(os.fsencode(os.sep)) + os.fsencode(os.sep)
+    if not cand_real.startswith(prefix):
+        return None
+    rel = cand_real[len(prefix) :]
+    sep_bytes = os.fsencode(os.sep)
+    if sep_bytes != b"/":
+        rel = rel.replace(sep_bytes, b"/")
+    return rel
+
+
+def _filter_porcelain_status_z(status_bytes: bytes, ignored_rel_bytes: frozenset[bytes]) -> bool:
+    """Return True if git status -z reports any dirty entry excluding declared untracked paths."""
+    tokens = status_bytes.split(b"\0")
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        if not entry:
+            idx += 1
+            continue
+        status_code = entry[:2]
+        path_bytes = entry[3:] if len(entry) > 3 else b""
+        if status_code[:1] in (b"R", b"C"):
+            idx += 2
+            return True
+        idx += 1
+        if status_code == b"??" and path_bytes in ignored_rel_bytes:
+            continue
+        return True
+    return False
+
+
+def _collect_dirty_tree_details(
+    repo_root: Path,
+    ignored_rel_bytes: frozenset[bytes] = frozenset(),
+) -> dict[str, Any]:
+    """Compute lossless byte-level hashes for staged diffs, unstaged diffs, and untracked files."""
     staged_bytes = _run_git_bytes(
         ["diff", "--binary", "--cached", "HEAD"],
         repo_root,
+        "ERR_GIT_PROVENANCE",
         "Unable to compute deterministic staged git diff against HEAD.",
     )
     unstaged_bytes = _run_git_bytes(
         ["diff", "--binary"],
         repo_root,
+        "ERR_GIT_PROVENANCE",
         "Unable to compute deterministic unstaged git diff.",
     )
     untracked_raw = _run_git_bytes(
         ["ls-files", "--others", "--exclude-standard", "-z"],
         repo_root,
+        "ERR_GIT_PROVENANCE",
         "Unable to enumerate untracked files for patch hash.",
     )
 
     untracked_rel_paths = sorted(
-        p.decode("utf-8", errors="replace") for p in untracked_raw.split(b"\0") if p
+        p for p in untracked_raw.split(b"\0") if p and p not in ignored_rel_bytes
     )
+    repo_root_bytes = os.fsencode(repo_root)
     untracked_entries: list[dict[str, str]] = []
     untracked_hasher = hashlib.sha256()
-    for rel_path in untracked_rel_paths:
-        target = repo_root / rel_path
+    for rel_bytes in untracked_rel_paths:
+        path_sha256 = hashlib.sha256(b"PATH\0" + rel_bytes).hexdigest()
+        raw_target = os.path.join(repo_root_bytes, rel_bytes)
         file_hasher = hashlib.sha256()
-        if target.is_symlink():
+        if os.path.islink(raw_target):
             kind = "symlink"
             file_hasher.update(b"SYMLINK\0")
-            file_hasher.update(os.readlink(target).encode("utf-8", errors="replace"))
-        elif target.is_file():
+            file_hasher.update(os.readlink(raw_target))
+        elif os.path.isfile(raw_target):
             kind = "file"
-            with target.open("rb") as handle:
+            with open(raw_target, "rb") as handle:
                 for chunk in iter(lambda: handle.read(65536), b""):
                     file_hasher.update(chunk)
         else:
             kind = "missing"
             file_hasher.update(b"MISSING\0")
         entry_sha = file_hasher.hexdigest()
-        untracked_entries.append({"relative_path": rel_path, "kind": kind, "sha256": entry_sha})
+        untracked_entries.append({"path_sha256": path_sha256, "kind": kind, "sha256": entry_sha})
         untracked_hasher.update(b"UNTRACKED\0")
-        untracked_hasher.update(rel_path.encode("utf-8"))
+        untracked_hasher.update(rel_bytes)
         untracked_hasher.update(b"\0")
         untracked_hasher.update(kind.encode("ascii"))
         untracked_hasher.update(b"\0")
@@ -1224,6 +1508,7 @@ def _collect_dirty_tree_details(repo_root: Path) -> dict[str, Any]:
 def collect_git_provenance(
     allow_dirty: bool,
     repo_path: Path | None = None,
+    ignored_paths: list[Path] | None = None,
 ) -> dict[str, Any]:
     """Resolve exact git commit and working-tree cleanliness, failing closed on dirty trees."""
     repo_root_hint = repo_path or Path(__file__).resolve().parents[3]
@@ -1231,13 +1516,15 @@ def collect_git_provenance(
         ["git", "rev-parse", "--show-toplevel"],
         cwd=repo_root_hint,
         capture_output=True,
-        text=True,
         check=False,
         timeout=5.0,
     )
     if root_res.returncode != 0 or not root_res.stdout.strip():
-        raise ValueError("Field evaluation requires a valid git repository for provenance.")
-    repo_root = Path(root_res.stdout.strip())
+        raise _FieldError(
+            "ERR_GIT_PROVENANCE",
+            "Field evaluation requires a valid git repository for provenance.",
+        )
+    repo_root = Path(os.fsdecode(root_res.stdout.rstrip(b"\r\n")))
 
     head_res = subprocess.run(
         ["git", "rev-parse", "HEAD"],
@@ -1248,24 +1535,32 @@ def collect_git_provenance(
         timeout=5.0,
     )
     if head_res.returncode != 0 or not head_res.stdout.strip():
-        raise ValueError("Unable to resolve git HEAD commit SHA.")
+        raise _FieldError("ERR_GIT_PROVENANCE", "Unable to resolve git HEAD commit SHA.")
     commit_sha = head_res.stdout.strip()
+
+    ignored_rel_bytes = frozenset(
+        rel
+        for path in (ignored_paths or [])
+        if (rel := _to_repo_relative_bytes(repo_root, path)) is not None
+    )
 
     status_bytes = _run_git_bytes(
         ["status", "--porcelain", "-z", "--untracked-files=all"],
         repo_root,
+        "ERR_GIT_PROVENANCE",
         "Unable to inspect git working tree status.",
     )
-    is_dirty = bool(status_bytes)
+    is_dirty = _filter_porcelain_status_z(status_bytes, ignored_rel_bytes)
 
     if is_dirty and not allow_dirty:
-        raise ValueError(
+        raise _FieldError(
+            "ERR_GIT_DIRTY",
             "Refusing field evaluation on a dirty git working tree. Commit changes cleanly or pass "
-            "--allow-dirty to emit a non_final=true exploratory report."
+            "--allow-dirty to emit a non_final=true exploratory report.",
         )
 
     if is_dirty:
-        dirty_details = _collect_dirty_tree_details(repo_root)
+        dirty_details = _collect_dirty_tree_details(repo_root, ignored_rel_bytes)
     else:
         dirty_details = {
             "staged_dirty": False,
@@ -1285,6 +1580,73 @@ def collect_git_provenance(
         "non_final": is_dirty,
         **dirty_details,
     }
+
+
+def _invoke_git_provenance(
+    allow_dirty: bool,
+    ignored_paths: list[Path],
+) -> dict[str, Any]:
+    """Call collect_git_provenance, forwarding ignored_paths when supported by mocks/impl."""
+    sig = inspect.signature(collect_git_provenance)
+    if "ignored_paths" in sig.parameters:
+        return collect_git_provenance(allow_dirty=allow_dirty, ignored_paths=ignored_paths)
+    return collect_git_provenance(allow_dirty)
+
+
+def _load_manifest_from_bytes(manifest_bytes: bytes, suffix: str) -> list[ManifestRecord]:
+    """Parse captured manifest bytes from an isolated verified snapshot without reopening source."""
+    normalized_suffix = suffix.lower()
+    if normalized_suffix not in (".csv", ".jsonl"):
+        raise _FieldError(
+            "ERR_MANIFEST_FORMAT",
+            "Unsupported manifest format; expected .csv or .jsonl.",
+        )
+    expected_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    try:
+        with tempfile.TemporaryDirectory(prefix="vs_manifest_") as tmp_dir:
+            snap_path = Path(tmp_dir) / f"manifest{normalized_suffix}"
+            with snap_path.open("wb") as handle:
+                handle.write(manifest_bytes)
+                handle.flush()
+            if hashlib.sha256(snap_path.read_bytes()).hexdigest() != expected_sha:
+                raise _FieldError(
+                    "ERR_MANIFEST_SNAPSHOT",
+                    "Manifest snapshot verification failed.",
+                )
+            return load_manifest(snap_path)
+    except _FieldError:
+        raise
+    except ManifestIOError as exc:
+        raise _FieldError(
+            "ERR_MANIFEST_INVALID",
+            "Manifest schema, format, or sample uniqueness validation failed.",
+        ) from exc
+    except OSError as exc:
+        raise _FieldError(
+            "ERR_MANIFEST_SNAPSHOT",
+            f"Manifest snapshot creation failed ({type(exc).__name__}).",
+        ) from exc
+
+
+def _format_safe_leakage_error(leakage: LeakageReport) -> str:
+    """Format leakage diagnostics using counts and split-pair categories only (no raw IDs)."""
+    parts: list[str] = []
+    if leakage.speaker_leakage:
+        spk_counts = {k: len(v) for k, v in sorted(leakage.speaker_leakage.items())}
+        parts.append(f"speaker_overlap_counts={spk_counts}")
+    if leakage.source_utterance_leakage:
+        utt_counts = {k: len(v) for k, v in sorted(leakage.source_utterance_leakage.items())}
+        parts.append(f"utterance_overlap_counts={utt_counts}")
+    if leakage.generator_leakage:
+        gen_counts = {k: len(v) for k, v in sorted(leakage.generator_leakage.items())}
+        parts.append(f"generator_overlap_counts={gen_counts}")
+    if leakage.codec_leakage:
+        codec_counts = {k: len(v) for k, v in sorted(leakage.codec_leakage.items())}
+        parts.append(f"codec_overlap_counts={codec_counts}")
+    if leakage.duplicate_checksums:
+        parts.append(f"duplicate_checksum_groups={len(leakage.duplicate_checksums)}")
+    detail = "; ".join(parts) if parts else "partition disjointness violated"
+    return f"Manifest leakage detected: {detail}."
 
 
 def _collect_environment_provenance(
@@ -1365,63 +1727,116 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if not 0.0 <= args.target_fpr <= 1.0:
-            raise ValueError("--target-fpr must be between 0 and 1.")
-        git_provenance = collect_git_provenance(allow_dirty=args.allow_dirty)
-        manifest_bytes = args.manifest.read_bytes()
-        records = load_manifest(args.manifest)
+            raise _FieldError("ERR_INVALID_TARGET_FPR", "--target-fpr must be between 0 and 1.")
+
+        protected_inputs: list[Path] = [args.manifest]
+        if args.config is not None:
+            protected_inputs.append(args.config)
+        _validate_output_paths(args.output, args.trials_output, protected_inputs)
+
+        declared_outputs: list[Path] = [
+            p for p in (args.output, args.trials_output) if p is not None
+        ]
+        initial_git = _invoke_git_provenance(args.allow_dirty, declared_outputs)
+
+        try:
+            if not args.manifest.is_file():
+                raise OSError("manifest_not_file")
+            manifest_bytes = args.manifest.read_bytes()
+        except OSError as exc:
+            raise _FieldError(
+                "ERR_MANIFEST_READ",
+                f"Unable to read manifest file ({type(exc).__name__}).",
+            ) from exc
+
+        manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+        records = _load_manifest_from_bytes(manifest_bytes, args.manifest.suffix)
+
         for split in ("dev", "test"):
             if {record.label for record in records if record.split == split} != {
                 "bonafide",
                 "spoof",
             }:
-                raise ValueError(f"The {split} split must contain bona fide and spoof trials.")
+                raise _FieldError(
+                    "ERR_MANIFEST_SPLITS",
+                    f"The {split} split must contain bona fide and spoof trials.",
+                )
         if any(
             record.split is None or not record.consent_licence_ref.strip() for record in records
         ):
-            raise ValueError("Each trial needs a split and a consent or license reference.")
+            raise _FieldError(
+                "ERR_MANIFEST_CONSENT",
+                "Each trial needs a split and a consent or license reference.",
+            )
         leakage = check_leakage(records)
         if leakage.has_leakage:
-            raise ValueError("Manifest leakage detected. " + " ".join(leakage.summary_messages[:5]))
+            raise _FieldError("ERR_MANIFEST_LEAKAGE", _format_safe_leakage_error(leakage))
+
         dev_generators = {r.generator_family for r in records if r.split != "test"}
         held_out = {r.generator_family for r in records if r.split == "test"} - dev_generators
-        config = load_config(args.config)
-        short_config = VoiceShieldConfig.model_validate(
-            {
-                **config.model_dump(),
-                "windowing": {**config.windowing.model_dump(), "allow_short_files": True},
-            }
-        )
-        detector = AASISTLDetector(
-            checkpoint_path=config.model.checkpoint_path,
-            model_id=config.model.model_id,
-            preferred_device=config.model.device_preferred,
-            fallback_to_cpu=config.model.fallback_to_cpu,
-        )
+
+        try:
+            config = load_config(args.config)
+            short_config = VoiceShieldConfig.model_validate(
+                {
+                    **config.model_dump(),
+                    "windowing": {**config.windowing.model_dump(), "allow_short_files": True},
+                }
+            )
+        except (ConfigError, OSError, ValueError) as exc:
+            raise _FieldError(
+                "ERR_CONFIG_LOAD",
+                f"Failed to load evaluation configuration ({type(exc).__name__}).",
+            ) from exc
+
+        if config.model.checkpoint_path is not None:
+            protected_inputs.append(Path(config.model.checkpoint_path))
+        protected_inputs.extend(args.manifest.parent / record.path for record in records)
+        _validate_output_paths(args.output, args.trials_output, protected_inputs)
+
+        try:
+            detector = AASISTLDetector(
+                checkpoint_path=config.model.checkpoint_path,
+                model_id=config.model.model_id,
+                preferred_device=config.model.device_preferred,
+                fallback_to_cpu=config.model.fallback_to_cpu,
+            )
+        except (OSError, RuntimeError, ValueError, ConfigError) as exc:
+            raise _FieldError(
+                "ERR_MODEL_INIT",
+                f"Detector initialization failed ({type(exc).__name__}).",
+            ) from exc
+
         trials = [
-            replay_trial(record, args.manifest.parent / record.path, detector, config, short_config)
+            replay_trial(
+                record,
+                args.manifest.parent / record.path,
+                detector,
+                config,
+                short_config,
+                manifest_sha256=manifest_sha256,
+            )
             for record in records
             if record.split in ("dev", "test")
         ]
-        manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
         config_hash = config.compute_hash()
         short_config_hash = short_config.compute_hash()
         env_provenance = _collect_environment_provenance(detector, config)
         checkpoint_sha256 = env_provenance["checkpoint"]["checkpoint_sha256"]
 
-        # Write the per-trial ledger before finalizing the aggregate report so the report records
-        # the completed ledger SHA-256 and record count without exposing local filesystem paths.
+        ledger_payload: str | None = None
+        expected_ledger_sha256: str | None = None
         if args.trials_output is not None:
-            ledger_sha256, ledger_count = _write_trials_ledger(
+            ledger_payload, expected_ledger_sha256, ledger_count = _format_trials_ledger_payload(
                 trials,
-                args.trials_output,
                 manifest_sha256=manifest_sha256,
                 config_hash=config_hash,
-                source_commit=str(git_provenance["commit_sha"]),
+                source_commit=str(initial_git["commit_sha"]),
                 checkpoint_sha256=checkpoint_sha256,
             )
             trials_ledger_info: dict[str, Any] = {
                 "written": True,
-                "sha256": ledger_sha256,
+                "sha256": expected_ledger_sha256,
                 "record_count": ledger_count,
             }
         else:
@@ -1431,34 +1846,71 @@ def main(argv: list[str] | None = None) -> int:
                 "record_count": 0,
             }
 
-        report = {
-            "report_schema_version": REPORT_SCHEMA_VERSION,
-            "non_final": git_provenance["non_final"],
-            "git": git_provenance,
-            "manifest_sha256": manifest_sha256,
-            "config_hash": config_hash,
-            "short_file_config_hash": short_config_hash,
-            "target_fpr": args.target_fpr,
-            "model": detector.provenance.model_dump(mode="json"),
-            "environment": env_provenance,
-            "trials_ledger": trials_ledger_info,
-            "held_out_generators": sorted(g for g in held_out if g),
-            "stream_replay": "20 ms PCM frames through StreamingSession with synchronous inference",
-            **compare(trials, args.target_fpr),
-        }
-        report_text = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
-        report_sha256 = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
-        if args.output is not None:
-            _atomic_write_text(args.output, report_text)
-    except (
-        AudioPreprocessingError,
-        ConfigError,
-        ManifestIOError,
-        OSError,
-        RuntimeError,
-        ValueError,
-    ) as exc:
+        compared = compare(trials, args.target_fpr)
+
+        def build_report_text() -> str:
+            report = {
+                "report_schema_version": REPORT_SCHEMA_VERSION,
+                "non_final": initial_git["non_final"],
+                "git": initial_git,
+                "manifest_sha256": manifest_sha256,
+                "config_hash": config_hash,
+                "short_file_config_hash": short_config_hash,
+                "target_fpr": args.target_fpr,
+                "model": detector.provenance.model_dump(mode="json"),
+                "environment": env_provenance,
+                "trials_ledger": trials_ledger_info,
+                "held_out_generators": sorted(g for g in held_out if g),
+                "stream_replay": (
+                    "20 ms PCM frames through StreamingSession with synchronous inference"
+                ),
+                **compared,
+            }
+            return json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
+
+        def verify_git_before_commit(temp_paths: list[Path]) -> None:
+            try:
+                current_git = _invoke_git_provenance(
+                    args.allow_dirty,
+                    [*declared_outputs, *temp_paths],
+                )
+            except _FieldError as exc:
+                if exc.code == "ERR_GIT_DIRTY":
+                    raise _FieldError(
+                        "ERR_GIT_PROVENANCE_DRIFT",
+                        "Git repository state changed during evaluation; aborting publication.",
+                    ) from exc
+                raise
+            if current_git != initial_git:
+                raise _FieldError(
+                    "ERR_GIT_PROVENANCE_DRIFT",
+                    "Git repository state changed during evaluation; aborting publication.",
+                )
+
+        try:
+            report_text, report_sha256 = _publish_outputs_transactionally(
+                report_dest=args.output,
+                trials_dest=args.trials_output,
+                ledger_payload=ledger_payload,
+                expected_ledger_sha256=expected_ledger_sha256,
+                build_report_text=build_report_text,
+                verify_git_before_commit=verify_git_before_commit,
+            )
+        except _FieldError:
+            raise
+        except OSError as exc:
+            raise _FieldError(
+                "ERR_PUBLICATION_FAILED",
+                f"Atomic publication of evaluation artifacts failed ({type(exc).__name__}).",
+            ) from exc
+    except _FieldError as exc:
         print(f"Field evaluation failed: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(
+            f"Field evaluation failed: Unexpected failure ({type(exc).__name__}) [ERR_INTERNAL].",
+            file=sys.stderr,
+        )
         return 1
 
     if args.output is not None:
@@ -1467,7 +1919,3 @@ def main(argv: list[str] | None = None) -> int:
         print(report_text, end="")
         print(f"Report SHA-256: {report_sha256}", file=sys.stderr)
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
