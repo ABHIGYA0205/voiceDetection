@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import subprocess
 from pathlib import Path
@@ -553,25 +552,59 @@ def test_ledger_privacy_abstained_null_scores_slices_uncertainty_and_determinism
         "pydantic",
     }
     assert payload["environment"]["inference_device"]
-    assert payload["evidence_sufficiency"]["status"] == "exploratory"
-    assert payload["evidence_sufficiency"]["dev"]["min_resolvable_empirical_fpr"] == 1.0
-    assert payload["evidence_sufficiency"]["dev"]["max_allowed_dev_false_positives"] == 0
-    assert payload["evidence_sufficiency"]["warnings"]
+    assert payload["trials_ledger"]["written"] is True
+    assert payload["trials_ledger"]["record_count"] == 6
+    assert payload["trials_ledger"]["sha256"] == hashlib.sha256(trials_1.read_bytes()).hexdigest()
+
+    suff = payload["evidence_sufficiency"]
+    assert suff["status"] == "exploratory"
+    assert "does NOT imply production validity" in suff["status_meaning"]
+    assert suff["criteria"]["sufficient_min_trials_per_split_class"] == 100
+    assert suff["criteria"]["sufficient_min_bonafide_hours_per_split"] == 1.0
+    assert suff["dev"]["min_resolvable_empirical_fpr"] == 1.0
+    assert suff["dev"]["max_allowed_dev_false_positives"] == 0
+    assert any("does NOT imply production validity" in w for w in suff["warnings"])
 
     file_test = payload["policies"]["file_current"]["test"]
     assert file_test["trials"] == 4
     assert file_test["spoof_trials"] == 2
     assert file_test["bonafide_trials"] == 2
-    assert file_test["tp"] == 1
-    assert file_test["fn"] == 1
-    assert file_test["fp"] == 1
-    assert file_test["tn"] == 1
-    assert file_test["detected_spoof"] == 1
-    assert file_test["missed_spoof"] == 1
-    assert file_test["genuine_false_positive"] == 1
-    assert file_test["genuine_non_alert"] == 1
     assert file_test["covered"] == 2
     assert file_test["abstentions"] == 2
+    assert "tn" not in file_test
+    assert "genuine_non_alert" not in file_test
+
+    op = file_test["operational_alert_metrics"]
+    assert op["spoof_alerted"] == 1
+    assert op["spoof_missed_alerts"] == 1
+    assert op["spoof_abstained_no_alert"] == 1
+    assert op["spoof_covered_no_alert"] == 0
+    assert op["bonafide_false_alert_clips"] == 1
+    assert op["bonafide_no_alert_clips"] == 1
+    assert op["bonafide_abstained_no_alert_clips"] == 1
+    assert op["bonafide_covered_no_alert_clips"] == 0
+    assert "tn" not in op
+
+    cov = file_test["covered_origin_verdict_metrics"]
+    assert cov["covered_trials"] == 2
+    assert cov["covered_spoof_trials"] == 1
+    assert cov["covered_bonafide_trials"] == 1
+    assert cov["tp"] == 1
+    assert cov["fn"] == 0
+    assert cov["fp"] == 1
+    # Abstained bona fide silent clip is excluded; only covered trials contribute to TN.
+    assert cov["tn"] == 0
+
+    # Candidate policy fitted on dev suppresses test-g-clean alert -> covered LOW verdict (TN=1),
+    # while test-g-silent remains abstained (bonafide_abstained_no_alert_clips=1) and excluded from TN.
+    top2_test = payload["policies"]["file_top_2"]["test"]
+    assert top2_test["coverage_by_class"]["bonafide"]["covered"] == 1
+    assert top2_test["coverage_by_class"]["bonafide"]["abstained"] == 1
+    assert top2_test["operational_alert_metrics"]["bonafide_covered_no_alert_clips"] == 1
+    assert top2_test["operational_alert_metrics"]["bonafide_abstained_no_alert_clips"] == 1
+    assert top2_test["covered_origin_verdict_metrics"]["tn"] == 1
+    assert top2_test["covered_origin_verdict_metrics"]["fp"] == 0
+
     assert file_test["spoof_recall_ci_95"]["denominator"] == 2
     assert file_test["bonafide_clip_fpr_ci_95"]["denominator"] == 2
     assert file_test["abstention_rate_ci_95"]["denominator"] == 4
@@ -604,11 +637,16 @@ def test_ledger_privacy_abstained_null_scores_slices_uncertainty_and_determinism
     assert len(ledger_rows) == 6
     by_id = {row["sample_id"]: row for row in ledger_rows}
     for row in ledger_rows:
+        assert row["manifest_sha256"] == payload["manifest_sha256"]
+        assert row["config_hash"] == payload["config_hash"]
+        assert row["source_commit"] == payload["git"]["commit_sha"]
+        assert row["checkpoint_sha256"] == payload["environment"]["checkpoint"]["checkpoint_sha256"]
         assert row["score_is_calibrated"] is False
         assert "speaker_id" not in row
         assert "source_utterance_id" not in row
         assert "path" not in row
     assert by_id["test-s-clipped"]["file_result"]["abstained"] is True
+    assert by_id["test-s-clipped"]["file_result"]["origin_verdict_allowed"] is False
     assert all(s is None for s in by_id["test-s-clipped"]["file_result"]["window_scores"])
     assert all(s is None for s in by_id["test-s-clipped"]["stream_result"]["window_scores"])
     assert by_id["test-g-silent"]["file_result"]["abstained"] is True
@@ -616,28 +654,53 @@ def test_ledger_privacy_abstained_null_scores_slices_uncertainty_and_determinism
     assert any(s is not None for s in by_id["test-s-clean"]["file_result"]["window_scores"])
 
 
+@pytest.mark.parametrize(
+    ("successes", "total", "expected_lower", "expected_upper"),
+    [
+        (0, 1, 0.0, 0.793451),
+        (1, 1, 0.206549, 1.0),
+        (0, 10, 0.0, 0.277533),
+        (10, 10, 0.722467, 1.0),
+        (0, 100, 0.0, 0.036993),
+        (100, 100, 0.963007, 1.0),
+    ],
+)
+def test_wilson_ci_numerical_boundaries(
+    successes: int, total: int, expected_lower: float, expected_upper: float
+) -> None:
+    interval = field.wilson_ci_95(successes, total)
+    assert interval is not None
+    assert interval["lower"] == pytest.approx(expected_lower, abs=1e-5)
+    assert interval["upper"] == pytest.approx(expected_upper, abs=1e-5)
+    assert interval["numerator"] == successes
+    assert interval["denominator"] == total
+    assert interval["upper"] > interval["lower"]
+
+
 def test_wilson_and_poisson_ci_boundaries() -> None:
-    zero = field.wilson_ci_95(0, 10)
-    assert zero is not None
-    assert zero["lower"] == 0.0
-    assert 0.25 < zero["upper"] < 0.35
-
-    full = field.wilson_ci_95(10, 10)
-    assert full is not None
-    assert 0.65 < full["lower"] < 0.75
-    assert full["upper"] == 1.0
-
     mid = field.wilson_ci_95(5, 10)
     assert mid is not None
     assert mid["lower"] == pytest.approx(1.0 - mid["upper"], abs=1e-9)
 
+    # Zero denominator returns unavailable/null instead of fabricated [0, 0].
     assert field.wilson_ci_95(0, 0) is None
 
-    p_zero = field.poisson_rate_ci_95(0, 2.0)
-    assert p_zero is not None
-    assert p_zero["lower"] == 0.0
-    assert p_zero["upper"] == pytest.approx(-math.log(0.025) / 2.0, rel=1e-6)
+    # Zero events over 1.0 exposure hour yields Garwood exact 95% upper rate ~ 3.688879 alerts/hr.
+    p_one_hour = field.poisson_rate_ci_95(0, 1.0)
+    assert p_one_hour is not None
+    assert p_one_hour["lower"] == 0.0
+    assert p_one_hour["upper"] == pytest.approx(3.688879, abs=1e-6)
+    assert p_one_hour["events"] == 0
+    assert p_one_hour["exposure_hours"] == 1.0
+
+    p_nonzero = field.poisson_rate_ci_95(3, 2.5)
+    assert p_nonzero is not None
+    assert 0.0 < p_nonzero["lower"] < p_nonzero["rate"] < p_nonzero["upper"]
+
+    # Zero or non-positive exposure returns unavailable/null.
+    assert field.poisson_rate_ci_95(0, 0.0) is None
     assert field.poisson_rate_ci_95(1, 0.0) is None
+    assert field.poisson_rate_ci_95(1, -1.0) is None
 
 
 def test_atomic_write_leaves_no_partial_file_on_failure(
@@ -657,39 +720,125 @@ def test_atomic_write_leaves_no_partial_file_on_failure(
     assert [p.name for p in tmp_path.iterdir()] == ["report.json"]
 
 
-def test_git_provenance_clean_dirty_refusal_and_deterministic_patch_hash(tmp_path: Path) -> None:
-    repo = tmp_path / "repo"
+def _init_temp_git_repo(repo: Path) -> Path:
     repo.mkdir()
     subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
     subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
-    tracked = repo / "tracked.txt"
-    tracked.write_text("base\n", encoding="utf-8")
-    subprocess.run(["git", "add", "tracked.txt"], cwd=repo, check=True)
+    tracked = repo / "tracked.py"
+    tracked.write_text("VALUE = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tracked.py"], cwd=repo, check=True)
     subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+    return tracked
+
+
+def test_git_provenance_staged_unstaged_untracked_spaces_ordering_and_no_abs_paths(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    tracked = _init_temp_git_repo(repo)
 
     clean = field.collect_git_provenance(allow_dirty=False, repo_path=repo)
     assert clean["dirty"] is False
     assert clean["non_final"] is False
+    assert clean["staged_dirty"] is False
+    assert clean["unstaged_dirty"] is False
+    assert clean["untracked_dirty"] is False
+    assert clean["staged_diff_sha256"] is None
+    assert clean["unstaged_diff_sha256"] is None
+    assert clean["untracked_files"] == []
     assert clean["working_tree_patch_sha256"] is None
     assert len(str(clean["commit_sha"])) == 40
 
-    tracked.write_text("modified\n", encoding="utf-8")
-    (repo / "untracked.txt").write_text("extra\n", encoding="utf-8")
+    # 1. Staged-only change
+    tracked.write_text("VALUE = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "tracked.py"], cwd=repo, check=True)
+    with pytest.raises(ValueError, match="Refusing field evaluation on a dirty git working tree"):
+        field.collect_git_provenance(allow_dirty=False, repo_path=repo)
+    staged_only = field.collect_git_provenance(allow_dirty=True, repo_path=repo)
+    assert staged_only["staged_dirty"] is True
+    assert staged_only["unstaged_dirty"] is False
+    assert staged_only["staged_diff_sha256"] is not None
+    assert staged_only["unstaged_diff_sha256"] is None
+    assert "VALUE = 2" not in json.dumps(staged_only)
+
+    # 2. Unstaged change on top of staged change
+    tracked.write_text("VALUE = 3\n", encoding="utf-8")
+    both_diffs = field.collect_git_provenance(allow_dirty=True, repo_path=repo)
+    assert both_diffs["staged_dirty"] is True
+    assert both_diffs["unstaged_dirty"] is True
+    assert both_diffs["staged_diff_sha256"] == staged_only["staged_diff_sha256"]
+    assert both_diffs["unstaged_diff_sha256"] is not None
+    assert both_diffs["working_tree_patch_sha256"] != staged_only["working_tree_patch_sha256"]
+
+    # 3. Untracked Python source, untracked config, and filename with spaces
+    untracked_py = repo / "src_extra.py"
+    untracked_py.write_text("SECRET_CONTENT = 'do-not-embed'\n", encoding="utf-8")
+    untracked_cfg = repo / "config override.yaml"
+    untracked_cfg.write_text("threshold: 0.77\n", encoding="utf-8")
+    spaced_dir = repo / "dir with spaces"
+    spaced_dir.mkdir()
+    spaced_file = spaced_dir / "nested file.py"
+    spaced_file.write_text("# spaced python\n", encoding="utf-8")
 
     with pytest.raises(ValueError, match="Refusing field evaluation on a dirty git working tree"):
         field.collect_git_provenance(allow_dirty=False, repo_path=repo)
 
-    dirty_a = field.collect_git_provenance(allow_dirty=True, repo_path=repo)
-    dirty_b = field.collect_git_provenance(allow_dirty=True, repo_path=repo)
-    assert dirty_a["dirty"] is True
-    assert dirty_a["non_final"] is True
-    assert dirty_a["working_tree_patch_sha256"] is not None
-    assert dirty_a["working_tree_patch_sha256"] == dirty_b["working_tree_patch_sha256"]
+    full_a = field.collect_git_provenance(allow_dirty=True, repo_path=repo)
+    full_b = field.collect_git_provenance(allow_dirty=True, repo_path=repo)
+    assert full_a == full_b
+    rel_paths = [entry["relative_path"] for entry in full_a["untracked_files"]]
+    assert rel_paths == sorted(rel_paths)
+    assert rel_paths == [
+        "config override.yaml",
+        "dir with spaces/nested file.py",
+        "src_extra.py",
+    ]
+    assert {entry["relative_path"]: entry["sha256"] for entry in full_a["untracked_files"]} == {
+        "config override.yaml": hashlib.sha256(untracked_cfg.read_bytes()).hexdigest(),
+        "dir with spaces/nested file.py": hashlib.sha256(spaced_file.read_bytes()).hexdigest(),
+        "src_extra.py": hashlib.sha256(untracked_py.read_bytes()).hexdigest(),
+    }
 
-    (repo / "untracked.txt").write_text("extra-2\n", encoding="utf-8")
-    dirty_c = field.collect_git_provenance(allow_dirty=True, repo_path=repo)
-    assert dirty_c["working_tree_patch_sha256"] != dirty_a["working_tree_patch_sha256"]
+    serialized = json.dumps(full_a)
+    assert str(repo) not in serialized
+    assert str(tmp_path) not in serialized
+    assert "SECRET_CONTENT" not in serialized
+    assert "threshold: 0.77" not in serialized
+
+    spaced_file.write_text("# modified spaced python\n", encoding="utf-8")
+    full_c = field.collect_git_provenance(allow_dirty=True, repo_path=repo)
+    assert full_c["untracked_files_sha256"] != full_a["untracked_files_sha256"]
+    assert full_c["working_tree_patch_sha256"] != full_a["working_tree_patch_sha256"]
+
+
+def test_git_provenance_unstaged_only_and_untracked_only(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    tracked = _init_temp_git_repo(repo)
+
+    tracked.write_text("VALUE = 99\n", encoding="utf-8")
+    unstaged_only = field.collect_git_provenance(allow_dirty=True, repo_path=repo)
+    assert unstaged_only["staged_dirty"] is False
+    assert unstaged_only["unstaged_dirty"] is True
+    assert unstaged_only["staged_diff_sha256"] is None
+    assert unstaged_only["unstaged_diff_sha256"] is not None
+
+    # Restore tracked file so only an untracked config remains.
+    subprocess.run(["git", "checkout", "--", "tracked.py"], cwd=repo, check=True)
+    cfg = repo / "extra.yaml"
+    cfg.write_text("mode: test\n", encoding="utf-8")
+    untracked_only = field.collect_git_provenance(allow_dirty=True, repo_path=repo)
+    assert untracked_only["staged_dirty"] is False
+    assert untracked_only["unstaged_dirty"] is False
+    assert untracked_only["untracked_dirty"] is True
+    assert untracked_only["untracked_files"] == [
+        {
+            "relative_path": "extra.yaml",
+            "kind": "file",
+            "sha256": hashlib.sha256(cfg.read_bytes()).hexdigest(),
+        }
+    ]
+    assert untracked_only["working_tree_patch_sha256"] is not None
 
 
 def test_cli_allow_dirty_marks_report_non_final(

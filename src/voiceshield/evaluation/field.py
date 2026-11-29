@@ -98,6 +98,7 @@ class PathOutcome:
 
     status: str
     decision_state: str
+    origin_verdict_allowed: bool
     covered: bool
     abstained: bool
     alert_times: tuple[float, ...]
@@ -209,6 +210,7 @@ def _summarize_file_outcome(
     return PathOutcome(
         status=file_res.status,
         decision_state=str(file_res.final_decision_state),
+        origin_verdict_allowed=bool(file_res.quality_origin_verdict_allowed),
         covered=observation.covered,
         abstained=not observation.covered,
         alert_times=observation.alert_times,
@@ -287,7 +289,14 @@ def _replay_stream(
 
     sorted_decisions = sorted(decisions, key=lambda decision: decision.window_index)
     stream_alerts = first_high_times(sorted_decisions)
-    covered = bool(stream_alerts) or any(d.state == DecisionState.LOW for d in sorted_decisions)
+    stream_origin_allowed = session.reliable_window_count > 0
+    covered = stream_origin_allowed and (
+        bool(stream_alerts)
+        or any(
+            d.state == DecisionState.LOW and d.window_index not in abstained_indices
+            for d in sorted_decisions
+        )
+    )
 
     fallback_rel = (
         verified.fallback_reliability.state
@@ -336,6 +345,7 @@ def _replay_stream(
     outcome = PathOutcome(
         status=stream_status,
         decision_state=session.temporal_policy.current_state.value,
+        origin_verdict_allowed=stream_origin_allowed,
         covered=covered,
         abstained=not covered,
         alert_times=stream_alerts,
@@ -454,9 +464,14 @@ def replay_trial(
         raise ValueError(f"Upload failed for {record.sample_id}: {file.error_message}")
 
     seconds = verified.duration_seconds
-    alerted = file.final_decision_state == DecisionState.HIGH
+    alerted = bool(
+        file.quality_origin_verdict_allowed and file.final_decision_state == DecisionState.HIGH
+    )
     file_observation = Observation(
-        covered=file.final_decision_state in (DecisionState.LOW, DecisionState.HIGH),
+        covered=bool(
+            file.quality_origin_verdict_allowed
+            and file.final_decision_state in (DecisionState.LOW, DecisionState.HIGH)
+        ),
         alert_times=(seconds,) if alerted else (),
     )
     file_outcome = _summarize_file_outcome(file, file_observation, verified)
@@ -477,9 +492,15 @@ def replay_trial(
                 f"Short-file upload failed for {record.sample_id}: {candidate_file.error_message}"
             )
         short_obs = Observation(
-            covered=candidate_file.final_decision_state in (DecisionState.LOW, DecisionState.HIGH),
+            covered=bool(
+                candidate_file.quality_origin_verdict_allowed
+                and candidate_file.final_decision_state in (DecisionState.LOW, DecisionState.HIGH)
+            ),
             alert_times=(seconds,)
-            if candidate_file.final_decision_state == DecisionState.HIGH
+            if (
+                candidate_file.quality_origin_verdict_allowed
+                and candidate_file.final_decision_state == DecisionState.HIGH
+            )
             else (),
         )
         short_file_outcome = _summarize_file_outcome(candidate_file, short_obs, verified)
@@ -593,46 +614,161 @@ def poisson_rate_ci_95(events: int, exposure_hours: float) -> dict[str, Any] | N
     }
 
 
+def _class_coverage_stats(rows: list[tuple[Trial, Observation]]) -> dict[str, Any]:
+    """Summarize trial coverage and abstention for a group of trials."""
+    total = len(rows)
+    covered = sum(result.covered for _, result in rows)
+    abstained = total - covered
+    return {
+        "trials": total,
+        "covered": covered,
+        "abstained": abstained,
+        "coverage_rate": covered / total if total else None,
+        "coverage_rate_ci_95": wilson_ci_95(covered, total),
+        "abstention_rate": abstained / total if total else None,
+        "abstention_rate_ci_95": wilson_ci_95(abstained, total),
+    }
+
+
 def summarize(rows: list[tuple[Trial, Observation]]) -> dict[str, Any]:
-    """Use all labeled clips as denominators, including cases with abstentions."""
+    """Summarize operational alert behavior (all trials) and covered origin verdicts separately."""
     spoof = [(trial, result) for trial, result in rows if trial.record.label == "spoof"]
     genuine = [(trial, result) for trial, result in rows if trial.record.label == "bonafide"]
+    cov_spoof = [(trial, result) for trial, result in spoof if result.covered]
+    cov_genuine = [(trial, result) for trial, result in genuine if result.covered]
+
+    # Group A: operational_alert_metrics (all labeled trials; alert vs no alert).
     first_alerts = [result.alert_times[0] for _, result in spoof if result.alert_times]
-    tp = len(first_alerts)
-    fn = len(spoof) - tp
-    fp = sum(bool(result.alert_times) for _, result in genuine)
-    tn = len(genuine) - fp
+    spoof_alerted = len(first_alerts)
+    spoof_missed_alerts = len(spoof) - spoof_alerted
+    spoof_abstained_no_alert = sum(
+        (not result.covered) and (not result.alert_times) for _, result in spoof
+    )
+    spoof_covered_no_alert = spoof_missed_alerts - spoof_abstained_no_alert
+
+    bonafide_false_alert_clips = sum(bool(result.alert_times) for _, result in genuine)
+    bonafide_no_alert_clips = len(genuine) - bonafide_false_alert_clips
+    bonafide_abstained_no_alert_clips = sum(
+        (not result.covered) and (not result.alert_times) for _, result in genuine
+    )
+    bonafide_covered_no_alert_clips = bonafide_no_alert_clips - bonafide_abstained_no_alert_clips
+
     false_alerts = sum(len(result.alert_times) for _, result in genuine)
     genuine_seconds = sum(trial.seconds for trial, _ in genuine)
     genuine_hours = genuine_seconds / 3600.0
-    covered = sum(result.covered for _, result in rows)
-    abstentions = len(rows) - covered
+
+    # Group B: covered_origin_verdict_metrics (only covered trials with LOW/HIGH origin decision).
+    cov_tp = sum(bool(result.alert_times) for _, result in cov_spoof)
+    cov_fn = len(cov_spoof) - cov_tp
+    cov_fp = sum(bool(result.alert_times) for _, result in cov_genuine)
+    cov_tn = len(cov_genuine) - cov_fp
+    cov_false_alerts = sum(len(result.alert_times) for _, result in cov_genuine)
+    cov_genuine_hours = sum(trial.seconds for trial, _ in cov_genuine) / 3600.0
+
+    coverage_overall = _class_coverage_stats(rows)
+    coverage_spoof = _class_coverage_stats(spoof)
+    coverage_bonafide = _class_coverage_stats(genuine)
+
     return {
         "trials": len(rows),
         "spoof_trials": len(spoof),
         "bonafide_trials": len(genuine),
-        "covered": covered,
-        "abstentions": abstentions,
-        "tp": tp,
-        "fp": fp,
-        "tn": tn,
-        "fn": fn,
-        "detected_spoof": tp,
-        "missed_spoof": fn,
-        "genuine_false_positive": fp,
-        "genuine_non_alert": tn,
+        "covered": coverage_overall["covered"],
+        "abstentions": coverage_overall["abstained"],
+        "coverage_by_class": {
+            "overall": coverage_overall,
+            "spoof": coverage_spoof,
+            "bonafide": coverage_bonafide,
+        },
+        "operational_alert_metrics": {
+            "scope_note": (
+                "Evaluated across all labeled trials (alert vs no alert). Abstained spoof trials "
+                "count as missed operational alerts; abstained bona fide trials produce no alert "
+                "and are NOT counted as authenticated or correctly classified human speech."
+            ),
+            "trials": len(rows),
+            "spoof_trials": len(spoof),
+            "bonafide_trials": len(genuine),
+            "spoof_alerted": spoof_alerted,
+            "spoof_missed_alerts": spoof_missed_alerts,
+            "spoof_covered_no_alert": spoof_covered_no_alert,
+            "spoof_abstained_no_alert": spoof_abstained_no_alert,
+            "bonafide_false_alert_clips": bonafide_false_alert_clips,
+            "bonafide_no_alert_clips": bonafide_no_alert_clips,
+            "bonafide_covered_no_alert_clips": bonafide_covered_no_alert_clips,
+            "bonafide_abstained_no_alert_clips": bonafide_abstained_no_alert_clips,
+            "spoof_recall": spoof_alerted / len(spoof) if spoof else None,
+            "spoof_recall_ci_95": wilson_ci_95(spoof_alerted, len(spoof)),
+            "bonafide_clip_fpr": (bonafide_false_alert_clips / len(genuine) if genuine else None),
+            "bonafide_clip_fpr_ci_95": wilson_ci_95(bonafide_false_alert_clips, len(genuine)),
+            "false_alerts": false_alerts,
+            "bonafide_audio_hours": genuine_hours,
+            "false_alerts_per_bonafide_hour": (
+                false_alerts / genuine_hours if genuine_hours > 0 else None
+            ),
+            "false_alerts_per_bonafide_hour_ci_95": poisson_rate_ci_95(false_alerts, genuine_hours),
+            "median_seconds_to_first_spoof_alert": median(first_alerts) if first_alerts else None,
+            "denominators": {
+                "trials": len(rows),
+                "spoof_trials": len(spoof),
+                "bonafide_trials": len(genuine),
+                "bonafide_audio_hours": genuine_hours,
+            },
+        },
+        "covered_origin_verdict_metrics": {
+            "scope_note": (
+                "Selective confusion metrics restricted strictly to trials where "
+                "origin_verdict_allowed was true and a LOW or HIGH origin decision was produced. "
+                "Abstained trials are excluded from TP, FP, TN, and FN."
+            ),
+            "covered_trials": len(cov_spoof) + len(cov_genuine),
+            "covered_spoof_trials": len(cov_spoof),
+            "covered_bonafide_trials": len(cov_genuine),
+            "tp": cov_tp,
+            "fp": cov_fp,
+            "tn": cov_tn,
+            "fn": cov_fn,
+            "detected_spoof": cov_tp,
+            "covered_spoof_missed": cov_fn,
+            "covered_bonafide_false_positive": cov_fp,
+            "covered_bonafide_low_verdict": cov_tn,
+            "selective_spoof_recall": cov_tp / len(cov_spoof) if cov_spoof else None,
+            "selective_spoof_recall_ci_95": wilson_ci_95(cov_tp, len(cov_spoof)),
+            "selective_spoof_miss_rate": cov_fn / len(cov_spoof) if cov_spoof else None,
+            "selective_spoof_miss_rate_ci_95": wilson_ci_95(cov_fn, len(cov_spoof)),
+            "selective_bonafide_fpr": cov_fp / len(cov_genuine) if cov_genuine else None,
+            "selective_bonafide_fpr_ci_95": wilson_ci_95(cov_fp, len(cov_genuine)),
+            "selective_bonafide_low_verdict_rate": (
+                cov_tn / len(cov_genuine) if cov_genuine else None
+            ),
+            "selective_bonafide_low_verdict_rate_ci_95": wilson_ci_95(cov_tn, len(cov_genuine)),
+            "covered_false_alerts": cov_false_alerts,
+            "covered_bonafide_audio_hours": cov_genuine_hours,
+            "selective_false_alerts_per_bonafide_hour": (
+                cov_false_alerts / cov_genuine_hours if cov_genuine_hours > 0 else None
+            ),
+            "selective_false_alerts_per_bonafide_hour_ci_95": poisson_rate_ci_95(
+                cov_false_alerts, cov_genuine_hours
+            ),
+            "denominators": {
+                "covered_trials": len(cov_spoof) + len(cov_genuine),
+                "covered_spoof_trials": len(cov_spoof),
+                "covered_bonafide_trials": len(cov_genuine),
+                "covered_bonafide_audio_hours": cov_genuine_hours,
+            },
+        },
         "denominators": {
             "trials": len(rows),
             "spoof_trials": len(spoof),
             "bonafide_trials": len(genuine),
             "bonafide_audio_hours": genuine_hours,
         },
-        "spoof_recall": tp / len(spoof) if spoof else None,
-        "spoof_recall_ci_95": wilson_ci_95(tp, len(spoof)),
-        "bonafide_clip_fpr": fp / len(genuine) if genuine else None,
-        "bonafide_clip_fpr_ci_95": wilson_ci_95(fp, len(genuine)),
-        "abstention_rate": abstentions / len(rows) if rows else None,
-        "abstention_rate_ci_95": wilson_ci_95(abstentions, len(rows)),
+        "spoof_recall": spoof_alerted / len(spoof) if spoof else None,
+        "spoof_recall_ci_95": wilson_ci_95(spoof_alerted, len(spoof)),
+        "bonafide_clip_fpr": bonafide_false_alert_clips / len(genuine) if genuine else None,
+        "bonafide_clip_fpr_ci_95": wilson_ci_95(bonafide_false_alert_clips, len(genuine)),
+        "abstention_rate": coverage_overall["abstention_rate"],
+        "abstention_rate_ci_95": coverage_overall["abstention_rate_ci_95"],
         "false_alerts": false_alerts,
         "bonafide_audio_hours": genuine_hours,
         "false_alerts_per_bonafide_hour": (
@@ -716,8 +852,25 @@ def _build_evidence_sufficiency(trials: list[Trial], target_fpr: float) -> dict[
     else:
         status = "sufficient"
 
+    scope_warning = (
+        "Mechanical sample-support status only ('sufficient' means solely that the documented "
+        "minimum clip counts, genuine audio hours, and dev target_fpr resolution thresholds were "
+        "met; it does NOT imply production validity, broad representativeness, calibrated "
+        "accuracy, or universal real-world reliability)."
+    )
+    warnings.append(scope_warning)
+
     return {
         "status": status,
+        "status_meaning": scope_warning,
+        "criteria": {
+            "exploratory_below_trials_per_split_class": MIN_EXPLORATORY_CLASS_TRIALS,
+            "sufficient_min_trials_per_split_class": MIN_RECOMMENDED_CLASS_TRIALS,
+            "sufficient_min_bonafide_hours_per_split": MIN_RECOMMENDED_BONAFIDE_HOURS,
+            "slice_limited_evidence_min_trials": MIN_SLICE_EVIDENCE_TRIALS,
+            "slice_limited_evidence_min_per_class": MIN_SLICE_CLASS_TRIALS,
+            "require_dev_target_fpr_resolution": True,
+        },
         "warnings": warnings,
         "dev": {
             "trials": len(dev),
@@ -848,6 +1001,7 @@ def _outcome_to_ledger_dict(outcome: PathOutcome | None) -> dict[str, Any] | Non
     return {
         "status": outcome.status,
         "decision_state": outcome.decision_state,
+        "origin_verdict_allowed": outcome.origin_verdict_allowed,
         "covered": outcome.covered,
         "abstained": outcome.abstained,
         "alert_times": list(outcome.alert_times),
@@ -867,10 +1021,21 @@ def _outcome_to_ledger_dict(outcome: PathOutcome | None) -> dict[str, Any] | Non
     }
 
 
-def build_trial_ledger_entry(trial: Trial) -> dict[str, Any]:
+def build_trial_ledger_entry(
+    trial: Trial,
+    *,
+    manifest_sha256: str | None = None,
+    config_hash: str | None = None,
+    source_commit: str | None = None,
+    checkpoint_sha256: str | None = None,
+) -> dict[str, Any]:
     """Serialize one privacy-safe per-trial record without paths, speaker IDs, or audio bytes."""
     record = trial.record
     return {
+        "manifest_sha256": manifest_sha256,
+        "config_hash": config_hash,
+        "source_commit": source_commit,
+        "checkpoint_sha256": checkpoint_sha256,
         "sample_id": record.sample_id,
         "label": record.label,
         "split": record.split,
@@ -915,58 +1080,119 @@ def _atomic_write_text(dest: Path, content: str) -> None:
         raise
 
 
-def _write_trials_ledger(trials: list[Trial], dest: Path) -> None:
-    """Write deterministic privacy-safe per-trial JSONL records atomically."""
+def _write_trials_ledger(
+    trials: list[Trial],
+    dest: Path,
+    *,
+    manifest_sha256: str,
+    config_hash: str,
+    source_commit: str,
+    checkpoint_sha256: str | None,
+) -> tuple[str, int]:
+    """Write deterministic privacy-safe per-trial JSONL ledger and return (sha256, record_count)."""
     lines = [
-        json.dumps(build_trial_ledger_entry(trial), sort_keys=True, allow_nan=False)
+        json.dumps(
+            build_trial_ledger_entry(
+                trial,
+                manifest_sha256=manifest_sha256,
+                config_hash=config_hash,
+                source_commit=source_commit,
+                checkpoint_sha256=checkpoint_sha256,
+            ),
+            sort_keys=True,
+            allow_nan=False,
+        )
         for trial in trials
     ]
     payload = ("\n".join(lines) + "\n") if lines else ""
     _atomic_write_text(dest, payload)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest(), len(trials)
 
 
-def _compute_working_tree_patch_sha256(repo_root: Path) -> str:
-    """Hash git diff HEAD plus sorted untracked files deterministically."""
-    hasher = hashlib.sha256()
-    diff_res = subprocess.run(
-        ["git", "diff", "--binary", "HEAD"],
-        cwd=repo_root,
+def _run_git_bytes(args: list[str], cwd: Path, error_message: str) -> bytes:
+    """Execute a git command returning raw stdout bytes, raising ValueError on failure."""
+    res = subprocess.run(
+        ["git", *args],
+        cwd=cwd,
         capture_output=True,
         check=False,
         timeout=15.0,
     )
-    if diff_res.returncode != 0:
-        raise ValueError("Unable to compute deterministic working tree diff against HEAD.")
-    hasher.update(b"DIFF\0")
-    hasher.update(diff_res.stdout)
+    if res.returncode != 0:
+        raise ValueError(error_message)
+    return res.stdout
 
-    untracked_res = subprocess.run(
-        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
-        cwd=repo_root,
-        capture_output=True,
-        check=False,
-        timeout=15.0,
+
+def _collect_dirty_tree_details(repo_root: Path) -> dict[str, Any]:
+    """Compute separate deterministic hashes for staged diffs, unstaged diffs, and untracked files."""
+    staged_bytes = _run_git_bytes(
+        ["diff", "--binary", "--cached", "HEAD"],
+        repo_root,
+        "Unable to compute deterministic staged git diff against HEAD.",
     )
-    if untracked_res.returncode != 0:
-        raise ValueError("Unable to enumerate untracked files for patch hash.")
-    untracked_paths = sorted(p for p in untracked_res.stdout.split(b"\0") if p)
-    for rel_bytes in untracked_paths:
-        rel_path = rel_bytes.decode("utf-8", errors="surrogateescape")
+    unstaged_bytes = _run_git_bytes(
+        ["diff", "--binary"],
+        repo_root,
+        "Unable to compute deterministic unstaged git diff.",
+    )
+    untracked_raw = _run_git_bytes(
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+        repo_root,
+        "Unable to enumerate untracked files for patch hash.",
+    )
+
+    untracked_rel_paths = sorted(
+        p.decode("utf-8", errors="replace") for p in untracked_raw.split(b"\0") if p
+    )
+    untracked_entries: list[dict[str, str]] = []
+    untracked_hasher = hashlib.sha256()
+    for rel_path in untracked_rel_paths:
         target = repo_root / rel_path
-        hasher.update(b"UNTRACKED\0")
-        hasher.update(rel_bytes)
-        hasher.update(b"\0")
+        file_hasher = hashlib.sha256()
         if target.is_symlink():
-            hasher.update(b"SYMLINK\0")
-            hasher.update(os.readlink(target).encode("utf-8", errors="surrogateescape"))
+            kind = "symlink"
+            file_hasher.update(b"SYMLINK\0")
+            file_hasher.update(os.readlink(target).encode("utf-8", errors="replace"))
         elif target.is_file():
-            hasher.update(b"FILE\0")
+            kind = "file"
             with target.open("rb") as handle:
                 for chunk in iter(lambda: handle.read(65536), b""):
-                    hasher.update(chunk)
+                    file_hasher.update(chunk)
         else:
-            hasher.update(b"MISSING\0")
-    return hasher.hexdigest()
+            kind = "missing"
+            file_hasher.update(b"MISSING\0")
+        entry_sha = file_hasher.hexdigest()
+        untracked_entries.append({"relative_path": rel_path, "kind": kind, "sha256": entry_sha})
+        untracked_hasher.update(b"UNTRACKED\0")
+        untracked_hasher.update(rel_path.encode("utf-8"))
+        untracked_hasher.update(b"\0")
+        untracked_hasher.update(kind.encode("ascii"))
+        untracked_hasher.update(b"\0")
+        untracked_hasher.update(entry_sha.encode("ascii"))
+        untracked_hasher.update(b"\0")
+
+    staged_sha = hashlib.sha256(staged_bytes).hexdigest() if staged_bytes else None
+    unstaged_sha = hashlib.sha256(unstaged_bytes).hexdigest() if unstaged_bytes else None
+    untracked_sha = untracked_hasher.hexdigest() if untracked_entries else None
+
+    combined = hashlib.sha256()
+    combined.update(b"STAGED\0")
+    combined.update(staged_bytes)
+    combined.update(b"UNSTAGED\0")
+    combined.update(unstaged_bytes)
+    combined.update(b"UNTRACKED_TREE\0")
+    combined.update((untracked_sha or "").encode("ascii"))
+
+    return {
+        "staged_dirty": bool(staged_bytes),
+        "unstaged_dirty": bool(unstaged_bytes),
+        "untracked_dirty": bool(untracked_entries),
+        "staged_diff_sha256": staged_sha,
+        "unstaged_diff_sha256": unstaged_sha,
+        "untracked_files_sha256": untracked_sha,
+        "untracked_files": untracked_entries,
+        "working_tree_patch_sha256": combined.hexdigest(),
+    }
 
 
 def collect_git_provenance(
@@ -999,17 +1225,12 @@ def collect_git_provenance(
         raise ValueError("Unable to resolve git HEAD commit SHA.")
     commit_sha = head_res.stdout.strip()
 
-    status_res = subprocess.run(
-        ["git", "status", "--porcelain"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=5.0,
+    status_bytes = _run_git_bytes(
+        ["status", "--porcelain", "-z", "--untracked-files=all"],
+        repo_root,
+        "Unable to inspect git working tree status.",
     )
-    if status_res.returncode != 0:
-        raise ValueError("Unable to inspect git working tree status.")
-    is_dirty = bool(status_res.stdout.strip())
+    is_dirty = bool(status_bytes)
 
     if is_dirty and not allow_dirty:
         raise ValueError(
@@ -1017,13 +1238,26 @@ def collect_git_provenance(
             "--allow-dirty to emit a non_final=true exploratory report."
         )
 
-    patch_sha256 = _compute_working_tree_patch_sha256(repo_root) if is_dirty else None
+    if is_dirty:
+        dirty_details = _collect_dirty_tree_details(repo_root)
+    else:
+        dirty_details = {
+            "staged_dirty": False,
+            "unstaged_dirty": False,
+            "untracked_dirty": False,
+            "staged_diff_sha256": None,
+            "unstaged_diff_sha256": None,
+            "untracked_files_sha256": None,
+            "untracked_files": [],
+            "working_tree_patch_sha256": None,
+        }
+
     return {
         "commit_sha": commit_sha,
         "dirty": is_dirty,
         "allow_dirty": allow_dirty,
         "non_final": is_dirty,
-        "working_tree_patch_sha256": patch_sha256,
+        **dirty_details,
     }
 
 
@@ -1142,25 +1376,52 @@ def main(argv: list[str] | None = None) -> int:
             for record in records
             if record.split in ("dev", "test")
         ]
+        manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
+        config_hash = config.compute_hash()
+        short_config_hash = short_config.compute_hash()
         env_provenance = _collect_environment_provenance(detector, config)
+        checkpoint_sha256 = env_provenance["checkpoint"]["checkpoint_sha256"]
+
+        # Write the per-trial ledger before finalizing the aggregate report so the report records
+        # the completed ledger SHA-256 and record count without exposing local filesystem paths.
+        if args.trials_output is not None:
+            ledger_sha256, ledger_count = _write_trials_ledger(
+                trials,
+                args.trials_output,
+                manifest_sha256=manifest_sha256,
+                config_hash=config_hash,
+                source_commit=str(git_provenance["commit_sha"]),
+                checkpoint_sha256=checkpoint_sha256,
+            )
+            trials_ledger_info: dict[str, Any] = {
+                "written": True,
+                "sha256": ledger_sha256,
+                "record_count": ledger_count,
+            }
+        else:
+            trials_ledger_info = {
+                "written": False,
+                "sha256": None,
+                "record_count": 0,
+            }
+
         report = {
             "report_schema_version": REPORT_SCHEMA_VERSION,
             "non_final": git_provenance["non_final"],
             "git": git_provenance,
-            "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
-            "config_hash": config.compute_hash(),
-            "short_file_config_hash": short_config.compute_hash(),
+            "manifest_sha256": manifest_sha256,
+            "config_hash": config_hash,
+            "short_file_config_hash": short_config_hash,
             "target_fpr": args.target_fpr,
             "model": detector.provenance.model_dump(mode="json"),
             "environment": env_provenance,
+            "trials_ledger": trials_ledger_info,
             "held_out_generators": sorted(g for g in held_out if g),
             "stream_replay": "20 ms PCM frames through StreamingSession with synchronous inference",
             **compare(trials, args.target_fpr),
         }
         report_text = json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n"
         report_sha256 = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
-        if args.trials_output is not None:
-            _write_trials_ledger(trials, args.trials_output)
         if args.output is not None:
             _atomic_write_text(args.output, report_text)
     except (
