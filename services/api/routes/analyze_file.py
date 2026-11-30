@@ -92,7 +92,7 @@ async def analyze_audio_file(
 ) -> FileInferenceResult:
     """Analyze an uploaded WAV or FLAC file without permanent storage.
 
-    - Processes audio strictly in memory with no retention.
+    - Processes audio without retaining recordings. Multipart uploads may use temporary disk spooling.
     - Evaluates 4.0-second sliding windows with deterministic feature extraction.
     - Concurrency-protected via process-wide single-worker inference executor suitable for Apple Silicon M3 unified memory.
     - Advisory output only: does NOT determine caller identity or fraud likelihood.

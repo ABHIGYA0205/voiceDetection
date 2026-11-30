@@ -1594,6 +1594,9 @@ export function resolveFileDecisionState(result: FileInferenceResult): Detection
   return 'insufficient_evidence';
 }
 
+const MAX_AUDIO_FILE_BYTES = 25 * 1024 * 1024;
+const WAITING_FOR_SPEECH = 'Start the microphone and speak normally to begin an assessment.';
+
 export const App: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'stream' | 'file'>('stream');
   const [readiness, setReadiness] = useState<SystemReadiness>({
@@ -1601,13 +1604,15 @@ export const App: React.FC = () => {
     is_mock_detector: false,
   });
   const [isMockDetector, setIsMockDetector] = useState<boolean>(false);
+  const [readinessAttempt, setReadinessAttempt] = useState(0);
+  const readinessRequestRef = useRef<Promise<boolean> | null>(null);
 
   // Streaming State
   const [connectionState, setConnectionState] = useState<ConnectionState>('disconnected');
   const [recordingState, setRecordingState] = useState<RecordingState>('idle');
   const [status, setStatus] = useState<DetectionStatus>('insufficient_evidence');
   const [reasonDetails, setReasonDetails] = useState<string>(
-    'Stream active speech to begin acoustic origin assessment.'
+    WAITING_FOR_SPEECH
   );
   const [uncalibratedScore, setUncalibratedScore] = useState<number | null>(null);
   const [smoothedScore, setSmoothedScore] = useState<number | null>(null);
@@ -1615,6 +1620,8 @@ export const App: React.FC = () => {
   const [thresholdHigh, setThresholdHigh] = useState<number>(0.65);
   const [operatingThresholdSource, setOperatingThresholdSource] = useState<string>('unvalidated_heuristic');
   const [activeSpeechSeconds, setActiveSpeechSeconds] = useState<number>(0);
+  const [streamFormat, setStreamFormat] = useState({ window: 4, hop: 1, minSpeech: 0.8 });
+  const [qualityReceived, setQualityReceived] = useState(false);
   const [qualityMetrics, setQualityMetrics] = useState<QualityMetrics>({
     isClipping: false,
     isSilent: false,
@@ -1636,8 +1643,9 @@ export const App: React.FC = () => {
 
   // File Analysis State
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [fileHopSeconds, setFileHopSeconds] = useState<number>(1.0);
-  const [fileThreshold, setFileThreshold] = useState<number>(0.65);
+  const [fileHopSeconds, setFileHopSeconds] = useState('');
+  const [fileThreshold, setFileThreshold] = useState('');
+  const [isFileDragging, setIsFileDragging] = useState(false);
   const [isFileAnalyzing, setIsFileAnalyzing] = useState<boolean>(false);
   const [fileResult, setFileResult] = useState<FileInferenceResult | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
@@ -1652,60 +1660,82 @@ export const App: React.FC = () => {
   const mountedRef = useRef<boolean>(true);
   const stopSentRef = useRef<boolean>(false);
   const stopTimerRef = useRef<number | null>(null);
+  const connectTimerRef = useRef<number | null>(null);
+  const captureGenerationRef = useRef(0);
+  const captureStartingRef = useRef(false);
+  const fileRequestRef = useRef<AbortController | null>(null);
 
-  // Check system readiness
   useEffect(() => {
-    let isMounted = true;
-    async function checkReadiness(): Promise<void> {
+    const controller = new AbortController();
+    let active = true;
+    const timeout = window.setTimeout(() => controller.abort(), 8000);
+    async function checkReadiness(): Promise<boolean> {
       try {
-        const resp = await fetch('/api/v1/ready');
+        const resp = await fetch('/api/v1/ready', { signal: controller.signal });
+        if (!active) return false;
+
         if (resp.ok) {
-          const data = (await resp.json()) as { is_mock_detector: boolean; device?: string; config_hash?: string; status?: string };
-          if (isMounted) {
-            setReadiness({
-              status: 'ready',
-              is_mock_detector: Boolean(data.is_mock_detector),
-              device: data.device,
-              config_hash: data.config_hash ?? null,
-            });
-            setIsMockDetector(Boolean(data.is_mock_detector));
+          const data = await resp.json();
+          if (!active) return false;
+          if (typeof data?.is_mock_detector !== 'boolean' ||
+              (data.status !== undefined && data.status !== 'ready') ||
+              data.model_loaded === false) {
+            throw new Error('The API did not return a valid detector readiness response.');
           }
-        } else if (resp.status === 503) {
-          const data = (await resp.json()) as { detail?: { reason?: string; message?: string } };
-          if (isMounted) {
-            setReadiness({
-              status: 'not_ready',
-              is_mock_detector: false,
-              reason:
-                data.detail?.reason ??
-                data.detail?.message ??
-                'Checkpoint absent or detector not initialized.',
-            });
-          }
-        } else {
-          if (isMounted) {
-            setReadiness({
-              status: 'error',
-              is_mock_detector: false,
-              reason: `VoiceShield readiness request failed with HTTP ${resp.status}.`,
-            });
-          }
+          setReadiness({
+            status: 'ready',
+            is_mock_detector: data.is_mock_detector,
+            device: typeof data.device === 'string' ? data.device : undefined,
+            checkpoint_verified: data.checkpoint_verified === true,
+          });
+          setIsMockDetector(data.is_mock_detector);
+          return true;
         }
-      } catch {
-        if (isMounted) {
+
+        if (resp.status === 503) {
+          const data = await resp.json();
+          if (!active) return false;
+          setReadiness({
+            status: 'not_ready',
+            is_mock_detector: false,
+            reason: data.detail?.message ?? data.detail?.reason ?? 'The detector checkpoint is unavailable.',
+          });
+        } else {
           setReadiness({
             status: 'error',
             is_mock_detector: false,
-            reason: 'VoiceShield API dev server not reached at /api. Start with "make api".',
+            reason: `VoiceShield readiness request failed with HTTP ${resp.status}.`,
           });
         }
+      } catch (err) {
+        if (active) {
+          setReadiness({
+            status: 'error',
+            is_mock_detector: false,
+            reason: controller.signal.aborted
+              ? 'The detector did not respond in time.'
+              : err instanceof TypeError ? 'The VoiceShield API could not be reached.'
+              : err instanceof Error ? err.message : 'The detector could not be reached.',
+          });
+        }
+      } finally {
+        window.clearTimeout(timeout);
       }
+      return false;
     }
-    void checkReadiness();
+    readinessRequestRef.current = checkReadiness();
     return () => {
-      isMounted = false;
+      active = false;
+      window.clearTimeout(timeout);
+      controller.abort();
     };
-  }, []);
+  }, [readinessAttempt]);
+
+  const retryReadiness = (): void => {
+    setReadiness({ status: 'checking', is_mock_detector: false });
+    setIsMockDetector(false);
+    setReadinessAttempt((attempt) => attempt + 1);
+  };
 
   const stopAudioCapture = useCallback((): void => {
     if (mediaStreamRef.current) {
@@ -1736,13 +1766,20 @@ export const App: React.FC = () => {
       }
       silentGainRef.current = null;
     }
-    if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
-      void audioContextRef.current.close();
-      audioContextRef.current = null;
+    const context = audioContextRef.current;
+    audioContextRef.current = null;
+    if (context && context.state !== 'closed') {
+      void context.close().catch(() => { /* Audio teardown is best effort. */ });
     }
   }, []);
 
   const forceCleanup = useCallback((): void => {
+    captureGenerationRef.current += 1;
+    captureStartingRef.current = false;
+    if (connectTimerRef.current !== null) {
+      window.clearTimeout(connectTimerRef.current);
+      connectTimerRef.current = null;
+    }
     if (stopTimerRef.current !== null) {
       window.clearTimeout(stopTimerRef.current);
       stopTimerRef.current = null;
@@ -1767,6 +1804,17 @@ export const App: React.FC = () => {
     }
   }, [stopAudioCapture]);
 
+  const failStream = useCallback((message: string): void => {
+    setStopSummary(null);
+    setErrorMessage(message);
+    setStatus('error');
+    setReasonDetails('The session did not produce a confirmed result. Start a new session to assess the audio.');
+    setUncalibratedScore(null);
+    setSmoothedScore(null);
+    setLiveOriginVerdictAllowed(false);
+    forceCleanup();
+  }, [forceCleanup]);
+
   const stopAudioAndDisconnect = useCallback((): void => {
     if (stopSentRef.current) return;
     stopAudioCapture();
@@ -1780,32 +1828,42 @@ export const App: React.FC = () => {
     try {
       ws.send(JSON.stringify({ type: 'stop' }));
     } catch {
-      forceCleanup();
+      failStream('The final microphone result could not be requested.');
       return;
     }
     stopTimerRef.current = window.setTimeout(() => {
-      forceCleanup();
-      setRecordingState('idle');
-      setConnectionState('disconnected');
+      failStream('The detector did not confirm the final microphone result.');
     }, 1800);
-  }, [forceCleanup, stopAudioCapture]);
+  }, [failStream, forceCleanup, stopAudioCapture]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      fileRequestRef.current?.abort();
       forceCleanup();
     };
   }, [forceCleanup]);
 
   const startStream = async (): Promise<void> => {
+    if (captureStartingRef.current || wsRef.current) return;
+    captureStartingRef.current = true;
+    const generation = ++captureGenerationRef.current;
+    const currentCapture = (): boolean => mountedRef.current && captureGenerationRef.current === generation;
+    if (readiness.status !== 'ready' && !await readinessRequestRef.current) {
+      if (currentCapture()) captureStartingRef.current = false;
+      return;
+    }
+    if (!currentCapture()) return;
+
     setErrorMessage(null);
     setStopSummary(null);
     setSessionCounters({ total: 0, reliable: 0, limited: 0, insufficient: 0, degraded: 0 });
     setTimeline([]);
     setActiveSpeechSeconds(0);
+    setQualityReceived(false);
     setStatus('insufficient_evidence');
-    setReasonDetails('Stream active speech to begin acoustic origin assessment.');
+    setReasonDetails('Speak normally while VoiceShield collects a complete window.');
     setUncalibratedScore(null);
     setSmoothedScore(null);
     setLiveOriginVerdictAllowed(false);
@@ -1820,6 +1878,9 @@ export const App: React.FC = () => {
     setConnectionState('connecting');
 
     try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw new Error('Microphone access requires a supported browser and a secure connection. You can still analyze a file.');
+      }
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
@@ -1828,20 +1889,27 @@ export const App: React.FC = () => {
           autoGainControl: false,
         },
       });
+      if (!currentCapture()) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       mediaStreamRef.current = stream;
 
       const AudioCtxClass =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtxClass) throw new Error('This browser does not support microphone analysis.');
       const audioCtx = new AudioCtxClass();
       audioContextRef.current = audioCtx;
       if (audioCtx.state === 'suspended') {
         await audioCtx.resume();
       }
 
+      if (!currentCapture()) return;
       try {
         await audioCtx.audioWorklet.addModule('/pcm-worklet-processor.js');
       } catch {
+        if (!currentCapture()) return;
         const workletCode = `
           class PCMWorkletProcessor extends AudioWorkletProcessor {
             constructor() {
@@ -1881,6 +1949,7 @@ export const App: React.FC = () => {
         }
       }
 
+      if (!currentCapture()) return;
       const sourceNode = audioCtx.createMediaStreamSource(stream);
       const workletNode = new AudioWorkletNode(audioCtx, 'pcm-worklet-processor');
       const silentGain = audioCtx.createGain();
@@ -1896,8 +1965,14 @@ export const App: React.FC = () => {
       const ws = new WebSocket(wsUrl);
       wsRef.current = ws;
       ws.binaryType = 'arraybuffer';
+      let started = false;
+      const currentSocket = (): boolean => currentCapture() && wsRef.current === ws;
+      connectTimerRef.current = window.setTimeout(() => {
+        if (currentSocket()) failStream('The detector did not start the microphone session in time.');
+      }, 12000);
 
       ws.onopen = () => {
+        if (!currentSocket()) return;
         setRecordingState('recording');
         const startPayload = {
           type: 'start',
@@ -1905,18 +1980,26 @@ export const App: React.FC = () => {
           sample_rate: audioCtx.sampleRate,
           channels: 1,
           pcm_encoding: 'int16',
-          metadata: { client: 'voiceshield-web-demo' },
+          metadata: { client: 'voiceshield-web' },
         };
-        ws.send(JSON.stringify(startPayload));
+        try {
+          ws.send(JSON.stringify(startPayload));
+        } catch {
+          failStream('The microphone session could not start.');
+        }
       };
 
       workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
-        if (ws.readyState === WebSocket.OPEN) {
+        if (!currentSocket() || !started || stopSentRef.current || ws.readyState !== WebSocket.OPEN) return;
+        try {
           ws.send(event.data);
+        } catch {
+          failStream('The microphone audio could not be sent.');
         }
       };
 
       ws.onmessage = (event: MessageEvent) => {
+        if (!currentSocket()) return;
         let raw: Record<string, unknown>;
         try {
           raw = JSON.parse(event.data as string) as Record<string, unknown>;
@@ -1932,9 +2015,23 @@ export const App: React.FC = () => {
         if (msgType === 'session_started') {
           try {
             const data = raw as unknown as ServerStartAck;
+            if (typeof data.session_id !== 'string' || !data.session_id) {
+              failStream('The detector returned an invalid session confirmation.');
+              return;
+            }
+            started = true;
+            if (connectTimerRef.current !== null) {
+              window.clearTimeout(connectTimerRef.current);
+              connectTimerRef.current = null;
+            }
             setConnectionState('connected');
-            if (data.is_mock_detector !== undefined) {
-              setIsMockDetector(Boolean(data.is_mock_detector));
+            if (Number.isFinite(data.window_seconds) && data.window_seconds > 0 &&
+                Number.isFinite(data.hop_seconds) && data.hop_seconds > 0 &&
+                Number.isFinite(data.min_speech_seconds) && data.min_speech_seconds > 0) {
+              setStreamFormat({ window: data.window_seconds, hop: data.hop_seconds, minSpeech: data.min_speech_seconds });
+            }
+            if (typeof data.is_mock_detector === 'boolean') {
+              setIsMockDetector(data.is_mock_detector);
             }
           } catch (err: unknown) {
             setStatus('error');
@@ -1948,6 +2045,7 @@ export const App: React.FC = () => {
         } else if (msgType === 'quality_update') {
           try {
             const data = raw as unknown as ServerQualityEvent;
+            setQualityReceived(true);
             setQualityMetrics({
               isClipping: Boolean(data.is_clipped),
               isSilent: Boolean(data.is_silent),
@@ -2163,56 +2261,68 @@ export const App: React.FC = () => {
       };
 
       ws.onerror = () => {
-        if (!mountedRef.current) return;
-        setConnectionState('error');
-        setStatus('error');
-        setErrorMessage('WebSocket connection error. Is the VoiceShield backend running?');
-        forceCleanup();
+        if (currentSocket()) failStream('The connection to the detector failed.');
       };
 
       ws.onclose = () => {
-        if (!mountedRef.current) return;
-        setConnectionState('disconnected');
-        setRecordingState('idle');
-        wsRef.current = null;
+        if (currentSocket()) failStream('The detector disconnected before confirming the final result.');
       };
     } catch (err: unknown) {
+      if (!currentCapture()) return;
       const errorMsg =
-        err instanceof Error ? err.message : 'Microphone permission denied or audio device error.';
-      setErrorMessage(errorMsg);
-      setRecordingState('error');
-      setConnectionState('error');
-      setStatus('error');
-      forceCleanup();
+        err instanceof Error ? err.message : 'Microphone permission was denied or the audio device is unavailable.';
+      failStream(errorMsg);
+    }
+  };
+
+  const selectAudioFile = (file: File): void => {
+    setFileResult(null);
+    if (!/\.(wav|flac)$/i.test(file.name)) {
+      setSelectedFile(null);
+      setFileError('Choose a WAV or FLAC file.');
+    } else if (file.size === 0 || file.size > MAX_AUDIO_FILE_BYTES) {
+      setSelectedFile(null);
+      setFileError(file.size === 0 ? 'The audio file is empty.' : 'Choose an audio file no larger than 25 MB.');
+    } else {
+      setFileError(null);
+      setSelectedFile(file);
     }
   };
 
   const handleFileAnalysis = async (e: React.FormEvent): Promise<void> => {
     e.preventDefault();
-    if (!selectedFile) return;
-
+    if (!selectedFile || fileRequestRef.current) return;
+    const controller = new AbortController();
+    fileRequestRef.current = controller;
     setIsFileAnalyzing(true);
     setFileError(null);
     setFileResult(null);
 
     try {
+      if (readiness.status !== 'ready' && !await readinessRequestRef.current) return;
+      if (controller.signal.aborted) return;
+
       const formData = new FormData();
       formData.append('file', selectedFile);
 
-      const url = `/api/v1/analyze/file?hop_seconds=${fileHopSeconds}&threshold=${fileThreshold}`;
-      const resp = await fetch(url, {
+      const params = new URLSearchParams();
+      if (fileHopSeconds !== '') params.set('hop_seconds', fileHopSeconds);
+      if (fileThreshold !== '') params.set('threshold', fileThreshold);
+      const query = params.toString();
+      const resp = await fetch(`/api/v1/analyze/file${query ? `?${query}` : ''}`, {
         method: 'POST',
         body: formData,
+        signal: controller.signal,
       });
+      if (controller.signal.aborted) return;
 
       if (!resp.ok) {
-        const errJson = (await resp.json()) as { detail?: { message?: string; error_code?: string } };
-        throw new Error(
-          errJson.detail?.message || `File analysis failed with HTTP status ${resp.status}`
-        );
+        const errJson = await resp.json().catch(() => null) as { detail?: { message?: string } } | null;
+        throw new Error(errJson?.detail?.message || `File analysis failed with HTTP status ${resp.status}`);
       }
 
       const rawResult = (await resp.json()) as Record<string, unknown>;
+      if (controller.signal.aborted) return;
 
       // 1. Context-aware validation of file aggregate and all windows
       const fileVal = validateFileAggregateAndWindows(rawResult);
@@ -2280,15 +2390,20 @@ export const App: React.FC = () => {
         setIsMockDetector(Boolean(fileData.is_mock_detector));
       }
     } catch (err: unknown) {
+      if (controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : 'Audio file analysis failed.';
       setFileError(msg);
       setFileResult(null);
     } finally {
-      setIsFileAnalyzing(false);
+      fileRequestRef.current = null;
+      if (mountedRef.current) setIsFileAnalyzing(false);
     }
   };
 
   const isRecording = recordingState === 'recording' || recordingState === 'stopping';
+  const isPreparingCapture = recordingState === 'requesting_permission';
+  const isAwaitingAudio = status === 'insufficient_evidence' && sessionCounters.total === 0 && !stopSummary;
+  const detectorUnavailable = readiness.status === 'error' || readiness.status === 'not_ready';
 
   const streamReliableCount = sessionCounters.reliable;
   const streamLimitedCount = sessionCounters.limited;
@@ -2331,49 +2446,55 @@ export const App: React.FC = () => {
     if (isMockDetector) {
       return { label: 'Mock Detector (Demo)', stateClass: 'mock' };
     }
-    return { label: 'Non-Mock Detector', stateClass: 'non-mock' };
+    return {
+      label: readiness.checkpoint_verified ? 'Verified checkpoint' : 'Non-Mock Detector',
+      stateClass: 'non-mock',
+    };
   })();
+
+  const changeTab = (tab: 'stream' | 'file'): void => {
+    if (tab === 'file') {
+      if (captureStartingRef.current && !isRecording) forceCleanup();
+      else if (isRecording) stopAudioAndDisconnect();
+    }
+    setActiveTab(tab);
+  };
 
   const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>): void => {
     if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
       e.preventDefault();
       const nextTab = activeTab === 'stream' ? 'file' : 'stream';
-      setActiveTab(nextTab);
+      changeTab(nextTab);
       const nextId = nextTab === 'stream' ? 'tab-stream-btn' : 'tab-file-btn';
       document.getElementById(nextId)?.focus();
     } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
       e.preventDefault();
       const prevTab = activeTab === 'file' ? 'stream' : 'file';
-      setActiveTab(prevTab);
+      changeTab(prevTab);
       const prevId = prevTab === 'stream' ? 'tab-stream-btn' : 'tab-file-btn';
       document.getElementById(prevId)?.focus();
     } else if (e.key === 'Home') {
       e.preventDefault();
-      setActiveTab('stream');
+      changeTab('stream');
       document.getElementById('tab-stream-btn')?.focus();
     } else if (e.key === 'End') {
       e.preventDefault();
-      setActiveTab('file');
+      changeTab('file');
       document.getElementById('tab-file-btn')?.focus();
     }
   };
 
   return (
     <div className="app-container">
-      {/* Header */}
+      <a className="skip-link" href="#analysis">Skip to analysis</a>
       <header className="header">
         <div className="brand">
           <div className="brand-icon" aria-hidden="true">
-            🛡️
+            <i /><i /><i /><i /><i />
           </div>
           <div className="brand-text">
-            <div className="brand-heading-row">
-              <h1 className="brand-title">VoiceShield</h1>
-              <span className="brand-badge">Advisory Acoustic Analysis</span>
-            </div>
-            <p className="brand-subtitle">
-              Local Microphone Advisory Demo (Local input only — does not capture cellular telephony)
-            </p>
+            <h1 className="brand-title">VoiceShield</h1>
+            <p className="brand-subtitle">Voice analysis workspace</p>
           </div>
         </div>
 
@@ -2401,6 +2522,7 @@ export const App: React.FC = () => {
             className={`status-pill pill-runtime-${runtimeInfo.stateClass}`}
             id="detector-runtime-pill"
             data-testid="detector-runtime-pill"
+            title={readiness.checkpoint_verified && !isMockDetector ? 'Loaded model weights passed integrity verification.' : undefined}
           >
             <span className="dot" aria-hidden="true" />
             <span>Runtime: {runtimeInfo.label}</span>
@@ -2418,92 +2540,101 @@ export const App: React.FC = () => {
         </div>
       </header>
 
-      {/* Model Not Ready Alert (if real mode without checkpoint) */}
-      {(readiness.status === 'not_ready' || readiness.status === 'error') && (
-        <div className="model-not-ready-banner" role="alert" id="model-not-ready-banner">
-          <strong>
-            {readiness.status === 'not_ready'
-              ? '⚠️ DETECTOR MODEL NOT READY'
-              : '⚠️ DETECTOR READINESS UNAVAILABLE'}
-          </strong>
-          <p>
-            {readiness.status === 'not_ready'
-              ? 'VoiceShield is running in real mode but the detector is not ready. Real mode refuses to mark model as ready without verified weights.'
-              : 'VoiceShield could not verify detector readiness. Streaming and file analysis remain unavailable until the API responds successfully.'}
-          </p>
-          {readiness.reason && <pre>{readiness.reason}</pre>}
-        </div>
-      )}
+      <div className="workspace">
+        <aside className="workspace-rail" aria-label="Analysis options and guidance">
+          {/* Navigation Tabs */}
+          <nav className="demo-tabs-nav" aria-label="Analysis mode navigation">
+            <div role="tablist" aria-label="Analysis Mode" className="demo-tabs">
+              <button
+                type="button"
+                role="tab"
+                className={`tab-btn ${activeTab === 'stream' ? 'active' : ''}`}
+                onClick={() => changeTab('stream')}
+                onKeyDown={handleTabKeyDown}
+                id="tab-stream-btn"
+                aria-selected={activeTab === 'stream'}
+                aria-controls="panel-stream"
+                tabIndex={activeTab === 'stream' ? 0 : -1}
+              >
+                <span className="ui-icon icon-mic" aria-hidden="true" />
+                <span>Live Microphone Stream</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                className={`tab-btn ${activeTab === 'file' ? 'active' : ''}`}
+                onClick={() => changeTab('file')}
+                onKeyDown={handleTabKeyDown}
+                id="tab-file-btn"
+                aria-selected={activeTab === 'file'}
+                aria-controls="panel-file"
+                tabIndex={activeTab === 'file' ? 0 : -1}
+              >
+                <span className="ui-icon icon-file" aria-hidden="true" />
+                <span>File Audio Analysis</span>
+              </button>
+            </div>
+          </nav>
 
-      {/* Mock Detector Visible Indicator Badge */}
-      {isMockDetector && (
-        <div
-          className="mock-detector-badge"
-          data-testid="mock-detector-badge"
-          role="status"
-          id="mock-detector-badge"
-        >
-          <span className="mock-badge-tag">[MOCK DETECTOR - TEST MODE]</span>
-          <span className="mock-badge-text">
-            Synthetic weights active for UI and transport demonstration. Anomaly scores are mock values
-            and do not evaluate deepfakes.
-          </span>
-        </div>
-      )}
+          <section className="verification-guide" aria-labelledby="verification-heading">
+            <h2 id="verification-heading">Verify independently</h2>
+            <p>If a caller asks for money, passwords, or codes, pause before acting.</p>
+            <p>Call back using a number you already trust, such as one saved in your contacts.</p>
+          </section>
 
-      {/* Navigation Tabs */}
-      <nav className="demo-tabs-nav" aria-label="Analysis mode navigation">
-        <div role="tablist" aria-label="Analysis Mode" className="demo-tabs">
-          <button
-            type="button"
-            role="tab"
-            className={`tab-btn ${activeTab === 'stream' ? 'active' : ''}`}
-            onClick={() => setActiveTab('stream')}
-            onKeyDown={handleTabKeyDown}
-            id="tab-stream-btn"
-            aria-selected={activeTab === 'stream'}
-            aria-controls="panel-stream"
-            tabIndex={activeTab === 'stream' ? 0 : -1}
-          >
-            <span aria-hidden="true">🎙️</span>
-            <span>Live Microphone Stream</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            className={`tab-btn ${activeTab === 'file' ? 'active' : ''}`}
-            onClick={() => setActiveTab('file')}
-            onKeyDown={handleTabKeyDown}
-            id="tab-file-btn"
-            aria-selected={activeTab === 'file'}
-            aria-controls="panel-file"
-            tabIndex={activeTab === 'file' ? 0 : -1}
-          >
-            <span aria-hidden="true">📁</span>
-            <span>File Audio Analysis</span>
-          </button>
-        </div>
-      </nav>
+          <details className="compliance-banner" id="compliance-banner">
+            <summary>Privacy notice &amp; scope</summary>
+            <p>Microphone audio and uploads are sent to the VoiceShield server for analysis. The app keeps no audio recording. Larger uploads may be temporarily spooled to disk during the request.</p>
+            <p>Live analysis uses your local microphone. It cannot capture cellular calls. Results are acoustic indicators and cannot establish identity or fraud.</p>
+          </details>
+        </aside>
 
-      {/* Strict Compliance and Privacy Banner */}
-      <div className="compliance-banner" id="compliance-banner">
-        <div className="compliance-row">
-          <span className="badge-tag">PRIVACY NOTICE:</span>
-          <span>
-            Audio is processed in volatile memory and immediately discarded. Audio is never stored in
-            your browser or on the server.
-          </span>
-        </div>
-        <div className="compliance-row">
-          <span className="badge-tag">ADVISORY NOTICE:</span>
-          <span>
-            VoiceShield outputs acoustic anomaly indicators only. It does not authenticate caller
-            identity and is not a fraud confirmation. Never automatically disconnect or block callers.
-          </span>
-        </div>
-      </div>
+        <main className="main-content" id="analysis" tabIndex={-1}>
+          <div className="workspace-heading">
+            <div>
+              <h2>{activeTab === 'stream' ? 'Live microphone' : 'Analyze a recording'}</h2>
+              <p>{activeTab === 'stream'
+                ? 'Check local microphone audio for signs of synthetic speech.'
+                : 'Check a voice recording for signs of synthetic speech.'}</p>
+            </div>
+          </div>
+          {/* Model Not Ready Alert (if real mode without checkpoint) */}
+          {(readiness.status === 'not_ready' || readiness.status === 'error') && (
+            <div className="model-not-ready-banner" role="alert" id="model-not-ready-banner">
+              <strong>
+                {readiness.status === 'not_ready'
+                  ? 'DETECTOR MODEL NOT READY'
+                  : 'DETECTOR READINESS UNAVAILABLE'}
+              </strong>
+              <p>
+                {readiness.status === 'not_ready'
+                  ? 'VoiceShield is running in real mode. Analysis requires a ready detector checkpoint.'
+                  : 'VoiceShield could not verify detector readiness. Streaming and file analysis remain unavailable until the API responds successfully.'}
+              </p>
+              {readiness.reason && <p className="system-message">{readiness.reason}</p>}
+              <button className="btn btn-secondary" type="button" onClick={retryReadiness}>
+                Retry connection
+              </button>
+            </div>
+          )}
 
-      {errorMessage && (
+          {/* Mock Detector Visible Indicator Badge */}
+          {isMockDetector && (
+            <div
+              className="mock-detector-badge"
+              data-testid="mock-detector-badge"
+              role="status"
+              id="mock-detector-badge"
+            >
+              <span className="mock-badge-tag">[MOCK DETECTOR - TEST MODE]</span>
+              <span className="mock-badge-text">
+                Synthetic weights active for UI and transport demonstration. Anomaly scores are mock values
+                and do not evaluate deepfakes.
+              </span>
+            </div>
+          )}
+
+      {activeTab === 'stream' && errorMessage && (
         <div className="alert-error" role="alert" id="stream-error-alert" aria-live="assertive">
           <span className="alert-icon" aria-hidden="true">
             ✕
@@ -2512,7 +2643,6 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      <main className="main-content">
         {/* ========================================================================= */}
         {/* TAB 1: Real-time Streaming Dashboard                                      */}
         {/* ========================================================================= */}
@@ -2524,9 +2654,8 @@ export const App: React.FC = () => {
             tabIndex={0}
             className="tabpanel-content"
           >
-            <h2 className="sr-only">Live Microphone Stream Analysis</h2>
             {/* Action Directive on High Anomaly — ONLY rendered when reliable and permitted */}
-            {status === 'high' && liveOriginVerdictAllowed && (
+            {status === 'high' && liveOriginVerdictAllowed && !isMockDetector && (
               <section
                 className="action-directive-high"
                 role="alert"
@@ -2534,7 +2663,7 @@ export const App: React.FC = () => {
                 id="high-status-action-banner"
               >
                 <div className="action-icon" aria-hidden="true">
-                  ⚠️
+                  !
                 </div>
                 <div className="action-body">
                   <h4>ACTION DIRECTIVE</h4>
@@ -2542,8 +2671,7 @@ export const App: React.FC = () => {
                     Pause and verify through a known independent channel.
                   </p>
                   <p className="action-subtext">
-                    Elevated synthetic speech anomaly score sustained over multiple consecutive windows. Do
-                    not rely on voice identity.
+                    The detector found sustained acoustic anomalies in the microphone audio.
                   </p>
                 </div>
               </section>
@@ -2555,8 +2683,37 @@ export const App: React.FC = () => {
               <div className="card status-card">
                 <h3 className="card-title">
                   <span>Assessment Status</span>
-                  <span className="sub-label">4.0s Window • 1.0s Hop</span>
+                  <span className="sub-label">{streamFormat.window.toFixed(1)} s window · {streamFormat.hop.toFixed(1)} s hop</span>
                 </h3>
+
+                <div className="controls-row capture-controls">
+                  {isPreparingCapture ? (
+                    <button type="button" className="btn btn-secondary" onClick={forceCleanup}>
+                      Cancel microphone setup
+                    </button>
+                  ) : !isRecording ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={startStream}
+                      disabled={detectorUnavailable}
+                      id="start-mic-button"
+                    >
+                      <span className="ui-icon icon-mic" aria-hidden="true" />
+                      Start Microphone Stream
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-danger"
+                      onClick={stopAudioAndDisconnect}
+                      disabled={recordingState === 'stopping'}
+                      id="stop-mic-button"
+                    >
+                      {recordingState === 'stopping' ? 'Finishing assessment…' : 'Stop Stream & Disconnect'}
+                    </button>
+                  )}
+                </div>
 
                 <div
                   className={`status-indicator-box status-box-${status}`}
@@ -2570,7 +2727,7 @@ export const App: React.FC = () => {
                       {status === 'low' && '[✓ LOW ANOMALY]'}
                       {status === 'uncertain' && '[? UNCERTAIN]'}
                       {status === 'high' && '[! HIGH ANOMALY]'}
-                      {status === 'insufficient_evidence' && '[... INSUFFICIENT SPEECH]'}
+                      {status === 'insufficient_evidence' && (isAwaitingAudio ? '[... AWAITING AUDIO]' : '[... INSUFFICIENT SPEECH]')}
                       {status === 'limited_reliability' && '[~ LIMITED RELIABILITY]'}
                       {status === 'error' && '[✕ ERROR]'}
                     </div>
@@ -2594,14 +2751,14 @@ export const App: React.FC = () => {
                     {status === 'low' && 'Low acoustic anomaly score — does not authenticate speech'}
                     {status === 'uncertain' && 'Uncertain / Ambiguous Zone'}
                     {status === 'high' && 'High Acoustic Anomaly Score'}
-                    {status === 'insufficient_evidence' && 'Insufficient Active Speech'}
+                    {status === 'insufficient_evidence' && (isAwaitingAudio ? 'Waiting for microphone audio' : 'Insufficient Active Speech')}
                     {status === 'limited_reliability' && 'Limited Reliability'}
                     {status === 'error' && 'Assessment Error'}
                   </div>
 
                   <p className="status-reason" id="status-reason-details">
                     {status === 'limited_reliability' && 'LIMITED RELIABILITY — ORIGIN VERDICT WITHHELD'}
-                    {status === 'insufficient_evidence' && 'INSUFFICIENT EVIDENCE — ORIGIN VERDICT WITHHELD'}
+                    {status === 'insufficient_evidence' && !isAwaitingAudio && 'INSUFFICIENT EVIDENCE — ORIGIN VERDICT WITHHELD'}
                     {status !== 'limited_reliability' && status !== 'insufficient_evidence' && reasonDetails}
                   </p>
                   {(status === 'limited_reliability' || status === 'insufficient_evidence') && reasonDetails && (
@@ -2627,9 +2784,10 @@ export const App: React.FC = () => {
                     <div className="score-block">
                       <span className="score-type">Score:</span>
                       <span className="score-value-pending" id="score-pending-value">
-                        {status === 'limited_reliability' || status === 'insufficient_evidence'
-                          ? 'N/A — inference withheld'
-                          : 'Awaiting 4.0s window...'}
+                        {isAwaitingAudio ? 'Waiting for speech'
+                          : status === 'limited_reliability' || status === 'insufficient_evidence'
+                            ? 'N/A — inference withheld'
+                            : `Awaiting a ${streamFormat.window.toFixed(1)} s window`}
                       </span>
                     </div>
                   )}
@@ -2644,29 +2802,7 @@ export const App: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Control Actions (Require User Gesture) */}
-                <div className="controls-row">
-                  {!isRecording ? (
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={startStream}
-                      id="start-mic-button"
-                    >
-                      🎤 Start Microphone Stream
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn-danger"
-                      onClick={stopAudioAndDisconnect}
-                      disabled={recordingState === 'stopping'}
-                      id="stop-mic-button"
-                    >
-                      {recordingState === 'stopping' ? '⏳ Stopping Stream...' : '⏹ Stop Stream & Disconnect'}
-                    </button>
-                  )}
-                </div>
+
               </div>
 
               {/* Quality & Gating Metrics Card */}
@@ -2680,12 +2816,13 @@ export const App: React.FC = () => {
                     <span className="metric-name">Active Speech in Window</span>
                     <span
                       className={`metric-status ${
-                        activeSpeechSeconds >= 0.8 ? 'metric-clean' : 'metric-warn'
+                        sessionCounters.total === 0 ? 'metric-pending' : activeSpeechSeconds >= streamFormat.minSpeech ? 'metric-clean' : 'metric-warn'
                       }`}
                       id="speech-duration-status"
                     >
-                      {activeSpeechSeconds.toFixed(2)}s / 4.0s{' '}
-                      {activeSpeechSeconds >= 0.8 ? '(Sufficient)' : '(Insufficient < 0.8s)'}
+                      {sessionCounters.total === 0
+                        ? 'Awaiting audio'
+                        : `${activeSpeechSeconds.toFixed(2)} s / ${streamFormat.window.toFixed(1)} s`}
                     </span>
                   </div>
 
@@ -2693,11 +2830,11 @@ export const App: React.FC = () => {
                     <span className="metric-name">Clipping Distortion</span>
                     <span
                       className={`metric-status ${
-                        qualityMetrics.isClipping ? 'metric-warn' : 'metric-clean'
+                        !qualityReceived ? 'metric-pending' : qualityMetrics.isClipping ? 'metric-warn' : 'metric-clean'
                       }`}
                       id="clipping-status"
                     >
-                      {qualityMetrics.isClipping
+                      {!qualityReceived ? 'Awaiting audio' : qualityMetrics.isClipping
                         ? `Clipping Detected (${qualityMetrics.clippingCount} frame(s))`
                         : 'Clean'}
                     </span>
@@ -2707,11 +2844,11 @@ export const App: React.FC = () => {
                     <span className="metric-name">Signal Energy (Silence Gate)</span>
                     <span
                       className={`metric-status ${
-                        qualityMetrics.isSilent ? 'metric-warn' : 'metric-clean'
+                        !qualityReceived ? 'metric-pending' : qualityMetrics.isSilent ? 'metric-warn' : 'metric-clean'
                       }`}
                       id="silence-status"
                     >
-                      {qualityMetrics.isSilent ? 'Near Silence (RMS < 1e-4)' : 'Active Signal'}
+                      {!qualityReceived ? 'Awaiting audio' : qualityMetrics.isSilent ? 'Near silence' : 'Active signal'}
                     </span>
                   </div>
 
@@ -2719,11 +2856,11 @@ export const App: React.FC = () => {
                     <span className="metric-name">Timing Continuity</span>
                     <span
                       className={`metric-status ${
-                        qualityMetrics.hasTimingGap ? 'metric-warn' : 'metric-clean'
+                        !qualityReceived ? 'metric-pending' : qualityMetrics.hasTimingGap ? 'metric-warn' : 'metric-clean'
                       }`}
                       id="timing-gap-status"
                     >
-                      {qualityMetrics.hasTimingGap
+                      {!qualityReceived ? 'Awaiting audio' : qualityMetrics.hasTimingGap
                         ? `Discontinuity Flagged (${qualityMetrics.gapCount} gap(s))`
                         : 'Continuous'}
                     </span>
@@ -2770,7 +2907,7 @@ export const App: React.FC = () => {
             <h3 className="timeline-title">Rolling Window Assessment Timeline</h3>
             {timeline.length === 0 ? (
               <p className="timeline-empty" id="timeline-empty-message">
-                No inference windows evaluated yet. Stream active speech for at least 4.0 seconds.
+                Windows appear here as the detector receives enough speech.
               </p>
             ) : (
               <div className="timeline-list" id="timeline-list" role="feed">
@@ -2840,37 +2977,48 @@ export const App: React.FC = () => {
           tabIndex={0}
           className="tabpanel-content"
         >
-          <h2 className="sr-only">Offline Audio File Analysis</h2>
           <section className="file-analysis-card" aria-label="Offline audio file analysis">
           <form onSubmit={handleFileAnalysis}>
             <div
-              className="file-dropzone"
-              onClick={() => document.getElementById('audio-file-input')?.click()}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  document.getElementById('audio-file-input')?.click();
+              className={`file-dropzone${isFileDragging ? ' dragging' : ''}`}
+              onDragOver={(e) => {
+                e.preventDefault();
+                if (!isFileAnalyzing) setIsFileDragging(true);
+              }}
+              onDragLeave={(e) => {
+                if (!(e.relatedTarget instanceof Node) || !e.currentTarget.contains(e.relatedTarget)) {
+                  setIsFileDragging(false);
                 }
               }}
-              tabIndex={0}
-              role="button"
-              aria-label="Upload audio file"
+              onDrop={(e) => {
+                e.preventDefault();
+                setIsFileDragging(false);
+                if (!isFileAnalyzing && e.dataTransfer.files[0]) {
+                  selectAudioFile(e.dataTransfer.files[0]);
+                }
+              }}
             >
-              <div className="file-dropzone-icon" aria-hidden="true">
-                📁
-              </div>
-              <p className="file-dropzone-text">Click or select a WAV or FLAC file to analyze</p>
-              <p className="file-dropzone-hint">
-                Standard 16 kHz mono conversion and 4.0s windowing are applied in memory.
-              </p>
+              <span className="file-dropzone-icon ui-icon icon-file" aria-hidden="true" />
+              <button
+                className="btn btn-secondary choose-file-button"
+                type="button"
+                disabled={isFileAnalyzing}
+                aria-label="Upload audio file"
+                onClick={() => document.getElementById('audio-file-input')?.click()}
+              >
+                {selectedFile ? 'Choose another file' : 'Choose audio file'}
+              </button>
+              <p className="file-dropzone-hint">or drop a WAV or FLAC file here · up to 25 MB and 5 minutes</p>
               <input
                 id="audio-file-input"
                 type="file"
                 accept=".wav,.flac,audio/wav,audio/flac"
-                style={{ display: 'none' }}
+                hidden
+                disabled={isFileAnalyzing}
                 onChange={(e) => {
-                  if (e.target.files && e.target.files[0]) {
-                    setSelectedFile(e.target.files[0]);
-                  }
+                  const file = e.currentTarget.files?.[0];
+                  if (file) selectAudioFile(file);
+                  e.currentTarget.value = '';
                 }}
               />
               {selectedFile && (
@@ -2880,43 +3028,53 @@ export const App: React.FC = () => {
               )}
             </div>
 
-            <div className="file-form-grid">
-              <div className="form-group">
-                <label htmlFor="hop-seconds-input">Window Hop Step (seconds):</label>
-                <input
-                  id="hop-seconds-input"
-                  type="number"
-                  min="0.25"
-                  max="4.0"
-                  step="0.25"
-                  value={fileHopSeconds}
-                  onChange={(e) => setFileHopSeconds(parseFloat(e.target.value) || 1.0)}
-                />
+            <details className="advanced-settings">
+              <summary>Advanced analysis settings</summary>
+              <p>Leave a field blank to use the detector’s configured setting. Threshold overrides are for experiments.</p>
+              <div className="file-form-grid">
+                <div className="form-group">
+                  <label htmlFor="hop-seconds-input">Window hop (seconds)</label>
+                  <input
+                    id="hop-seconds-input"
+                    type="number"
+                    min="0.25"
+                    max="4.0"
+                    step="0.25"
+                    placeholder="Detector default"
+                    value={fileHopSeconds}
+                    onChange={(e) => setFileHopSeconds(e.target.value)}
+                  />
+                </div>
+                <div className="form-group">
+                  <label htmlFor="threshold-input">Decision threshold</label>
+                  <input
+                    id="threshold-input"
+                    type="number"
+                    min="0"
+                    max="1"
+                    step="any"
+                    placeholder="Detector default"
+                    value={fileThreshold}
+                    onChange={(e) => setFileThreshold(e.target.value)}
+                  />
+                </div>
               </div>
+            </details>
 
-              <div className="form-group">
-                <label htmlFor="threshold-input">Decision Threshold:</label>
-                <input
-                  id="threshold-input"
-                  type="number"
-                  min="0.05"
-                  max="0.95"
-                  step="0.05"
-                  value={fileThreshold}
-                  onChange={(e) => setFileThreshold(parseFloat(e.target.value) || 0.65)}
-                />
-              </div>
-            </div>
-
-            <div className="controls-row">
+            <div className="controls-row file-controls">
               <button
                 type="submit"
                 className="btn btn-primary"
-                disabled={!selectedFile || isFileAnalyzing}
+                disabled={!selectedFile || isFileAnalyzing || detectorUnavailable}
                 id="submit-file-analysis-button"
               >
-                {isFileAnalyzing ? '⏳ Evaluating 4.0s Windows...' : '⚡ Analyze Audio File'}
+                {isFileAnalyzing ? 'Analyzing recording…' : 'Analyze Audio File'}
               </button>
+              {isFileAnalyzing && (
+                <button type="button" className="btn btn-secondary" onClick={() => fileRequestRef.current?.abort()}>
+                  Cancel analysis
+                </button>
+              )}
             </div>
           </form>
 
@@ -2931,6 +3089,30 @@ export const App: React.FC = () => {
 
           {fileResult && (
             <div className="file-results-card" style={{ marginTop: '1.5rem' }}>
+              {/* Action Directive on High Anomaly File — permitted ONLY when success, origin permitted, reliable windows > 0, and no degraded/limited windows */}
+              {fileVerdictPermitted && !fileResult.is_mock_detector &&
+                fileResult.final_decision_state?.toLowerCase() === 'high' && (
+                <section
+                  className="action-directive-high"
+                  role="alert"
+                  aria-live="assertive"
+                  style={{ marginBottom: '1.25rem' }}
+                >
+                  <div className="action-icon" aria-hidden="true">
+                    !
+                  </div>
+                  <div className="action-body">
+                    <h4>ACTION DIRECTIVE</h4>
+                    <p className="action-strong">
+                      Pause and verify through a known independent channel.
+                    </p>
+                    <p className="action-subtext">
+                      The detector found sustained acoustic anomalies in this recording.
+                    </p>
+                  </div>
+                </section>
+              )}
+
               <div className="file-verdict-summary">
                 <div className="verdict-stat">
                   <div className="verdict-stat-label">Advisory Verdict</div>
@@ -3060,7 +3242,7 @@ export const App: React.FC = () => {
                   margin: '1rem 0',
                   padding: '0.75rem 1rem',
                   borderRadius: '6px',
-                  background: 'rgba(255, 255, 255, 0.05)',
+                  background: 'var(--bg-secondary)',
                   fontSize: '0.85rem',
                 }}
               >
@@ -3099,29 +3281,7 @@ export const App: React.FC = () => {
                 </div>
               </section>
 
-              {/* Action Directive on High Anomaly File — permitted ONLY when success, origin permitted, reliable windows > 0, and no degraded/limited windows */}
-              {fileVerdictPermitted &&
-                fileResult.final_decision_state?.toLowerCase() === 'high' && (
-                <section
-                  className="action-directive-high"
-                  role="alert"
-                  aria-live="assertive"
-                  style={{ marginBottom: '1.25rem' }}
-                >
-                  <div className="action-icon" aria-hidden="true">
-                    ⚠️
-                  </div>
-                  <div className="action-body">
-                    <h4>ACTION DIRECTIVE</h4>
-                    <p className="action-strong">
-                      Pause and verify through a known independent channel.
-                    </p>
-                    <p className="action-subtext">
-                      Multiple consecutive temporal windows exhibited elevated synthetic acoustic anomaly scores.
-                    </p>
-                  </div>
-                </section>
-              )}
+
 
               <p className="status-reason" style={{ marginBottom: '1rem' }}>
                 {fileResult.temporal_rule_explanation}
@@ -3209,7 +3369,8 @@ export const App: React.FC = () => {
         </section>
         </div>
       )}
-      </main>
+        </main>
+      </div>
     </div>
   );
 };

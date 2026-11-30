@@ -2,6 +2,9 @@ import { test, expect } from '@playwright/test';
 
 test.describe('VoiceShield Real-Time Microphone Dashboard', () => {
   test.beforeEach(async ({ page }) => {
+    await page.route('**/api/v1/ready', (route) => route.fulfill({
+      json: { status: 'ready', model_loaded: true, is_mock_detector: false, device: 'cpu' },
+    }));
     // Inject synthetic audio source and mocked WebSocket protocol
     await page.addInitScript(() => {
       // 1. Synthetic Web Audio MediaStream Source
@@ -69,7 +72,7 @@ test.describe('VoiceShield Real-Time Microphone Dashboard', () => {
                   max_frame_bytes: 131072,
                   max_stream_duration_seconds: 3600.0,
                   idle_timeout_seconds: 30.0,
-                  is_mock_detector: true,
+                  is_mock_detector: false,
                 });
               }, 50);
             } else if (parsed.type === 'stop') {
@@ -194,15 +197,16 @@ test.describe('VoiceShield Real-Time Microphone Dashboard', () => {
     // 1. Verify Scope & Privacy Notices
     await expect(page.locator('h1.brand-title')).toHaveText('VoiceShield');
     await expect(page.locator('p.brand-subtitle')).toContainText(
-      'Local input only — does not capture cellular telephony'
+      'Voice analysis workspace'
     );
+    await page.getByText('Privacy notice & scope').click();
     await expect(page.locator('#compliance-banner')).toContainText(
-      'Audio is processed in volatile memory and immediately discarded. Audio is never stored in your browser or on the server.'
+      'Larger uploads may be temporarily spooled to disk during the request.'
     );
 
-    // Initial status should be insufficient speech / awaiting activation
+    // An idle session is waiting for audio
     await expect(page.locator('#accessible-status-indicator')).toHaveText(
-      '[... INSUFFICIENT SPEECH]'
+      '[... AWAITING AUDIO]'
     );
     await expect(page.locator('#connection-state-pill')).toContainText('disconnected');
     await expect(page.locator('#recording-state-pill')).toContainText('idle');
