@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -28,6 +29,20 @@ from voiceshield.data.schema import ManifestRecord
 from voiceshield.evaluation import field
 from voiceshield.models.base import DetectorOutput
 from voiceshield.pipeline.file_evaluator import evaluate_audio
+
+
+def test_field_benchmark_runs_as_documented_module() -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    result = subprocess.run(
+        [sys.executable, "-B", "-m", "voiceshield.evaluation.field", "--help"],
+        cwd=repo_root,
+        env={**os.environ, "PYTHONPATH": str(repo_root / "src")},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "--manifest" in result.stdout
+    assert "--trials-output" in result.stdout
 
 
 class WavFactory(Protocol):

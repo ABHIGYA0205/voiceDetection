@@ -1911,3 +1911,7 @@ def main(argv: list[str] | None = None) -> int:
         print(report_text, end="")
         print(f"Report SHA-256: {report_sha256}", file=sys.stderr)
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
