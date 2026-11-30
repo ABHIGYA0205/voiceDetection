@@ -9,6 +9,7 @@ import json
 import math
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1233,16 +1234,18 @@ def _stage_existing_backup(dest: Path) -> Path | None:
         return None
     tmp_path: Path | None = None
     try:
-        data = dest.read_bytes()
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=dest.parent,
-            prefix=f".{dest.name}.backup-",
-            suffix=".tmp",
-            delete=False,
-        ) as handle:
+        with (
+            dest.open("rb") as source,
+            tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=dest.parent,
+                prefix=f".{dest.name}.backup-",
+                suffix=".tmp",
+                delete=False,
+            ) as handle,
+        ):
             tmp_path = Path(handle.name)
-            handle.write(data)
+            shutil.copyfileobj(source, handle)
             handle.flush()
             os.fsync(handle.fileno())
         return tmp_path
@@ -1302,49 +1305,32 @@ def _publish_outputs_transactionally(
     build_report_text: Callable[[], str],
     verify_git_before_commit: Callable[[list[Path]], None],
 ) -> tuple[str, str]:
-    """Stage outputs, re-verify provenance, commit report+ledger safely, and verify ledger hash.
-
-    Returns (report_text, report_sha256). Any failure publishing the report leaves any
-    pre-existing report/ledger pair intact and cleans up unpublished staged temp files.
-    """
-    staged_trials: Path | None = None
-    staged_report: Path | None = None
-    backup_report: Path | None = None
-    report_committed = False
+    """Stage outputs, re-verify provenance, and restore prior outputs if publication fails."""
+    staged: dict[Path, Path] = {}
+    backups: dict[Path, Path] = {}
+    published: list[Path] = []
     try:
-        temp_paths: list[Path] = []
-        if trials_dest is not None and ledger_payload is not None:
-            staged_trials = _stage_text(trials_dest, ledger_payload, role="staged")
-            temp_paths.append(staged_trials)
-
         report_text = build_report_text()
         report_sha256 = hashlib.sha256(report_text.encode("utf-8")).hexdigest()
 
         if report_dest is not None:
-            staged_report = _stage_text(report_dest, report_text, role="staged")
-            temp_paths.append(staged_report)
-            backup_report = _stage_existing_backup(report_dest)
-            if backup_report is not None:
-                temp_paths.append(backup_report)
+            staged[report_dest] = _stage_text(report_dest, report_text, role="staged")
+        if trials_dest is not None and ledger_payload is not None:
+            staged[trials_dest] = _stage_text(trials_dest, ledger_payload, role="staged")
 
-        verify_git_before_commit(temp_paths)
+        for dest in staged:
+            backup = _stage_existing_backup(dest)
+            if backup is not None:
+                backups[dest] = backup
 
-        # Explicit commit point: commit report first when both targets exist so any failure
-        # replacing report_dest leaves an existing (report_dest, trials_dest) pair untouched.
-        # If trials_dest replacement subsequently fails, rollback restores backup_report.
-        if report_dest is not None and staged_report is not None:
-            os.replace(staged_report, report_dest)
-            staged_report = None
-            report_committed = True
+        verify_git_before_commit([*staged.values(), *backups.values()])
 
-        if trials_dest is not None and staged_trials is not None:
-            os.replace(staged_trials, trials_dest)
-            staged_trials = None
-
-        if report_dest is not None:
-            _fsync_dir(report_dest.parent)
-        if trials_dest is not None:
-            _fsync_dir(trials_dest.parent)
+        # Publish the report first, then the ledger. Restore both if verification fails.
+        for dest, staged_file in staged.items():
+            os.replace(staged_file, dest)
+            published.append(dest)
+        for directory in dict.fromkeys(dest.parent for dest in published):
+            _fsync_dir(directory)
 
         if trials_dest is not None and expected_ledger_sha256 is not None:
             if not trials_dest.is_file():
@@ -1352,28 +1338,34 @@ def _publish_outputs_transactionally(
                     "ERR_LEDGER_MISSING_POST_COMMIT",
                     "Trials ledger missing after publication commit.",
                 )
-            committed_sha = hashlib.sha256(trials_dest.read_bytes()).hexdigest()
-            if committed_sha != expected_ledger_sha256:
+            if _compute_file_sha256(trials_dest) != expected_ledger_sha256:
                 raise _FieldError(
                     "ERR_LEDGER_HASH_MISMATCH_POST_COMMIT",
                     "Committed trials ledger SHA-256 verification failed.",
                 )
         return report_text, report_sha256
     except BaseException:
-        if report_committed and report_dest is not None:
+        rollback_error: OSError | None = None
+        for dest in reversed(published):
+            # Keep the private backup on disk if restoring it fails.
+            backup = backups.pop(dest, None)
             try:
-                if backup_report is not None and backup_report.exists():
-                    os.replace(backup_report, report_dest)
-                    backup_report = None
+                if backup is None:
+                    dest.unlink(missing_ok=True)
                 else:
-                    report_dest.unlink(missing_ok=True)
-            except OSError:
-                pass
+                    os.replace(backup, dest)
+                _fsync_dir(dest.parent)
+            except OSError as exc:
+                rollback_error = exc
+        if rollback_error is not None:
+            raise _FieldError(
+                "ERR_OUTPUT_ROLLBACK_FAILED",
+                "Unable to restore a previous output after publication failed.",
+            ) from rollback_error
         raise
     finally:
-        for tmp in (staged_trials, staged_report, backup_report):
-            if tmp is not None:
-                tmp.unlink(missing_ok=True)
+        for tmp in (*staged.values(), *backups.values()):
+            tmp.unlink(missing_ok=True)
 
 
 def _run_git_bytes(args: list[str], cwd: Path, code: str, error_message: str) -> bytes:

@@ -1315,6 +1315,34 @@ def test_transaction_publication_preserves_prior_pair_on_report_and_ledger_failu
     assert sorted(p.name for p in out_dir.iterdir()) == ["report.json", "trials.jsonl"]
 
 
+@pytest.mark.parametrize("existing_pair", [True, False])
+def test_transaction_rolls_back_both_outputs_on_post_commit_verification_failure(
+    tmp_path: Path, existing_pair: bool
+) -> None:
+    report_dest = tmp_path / "report.json"
+    trials_dest = tmp_path / "trials.jsonl"
+    if existing_pair:
+        report_dest.write_text("prior report", encoding="utf-8")
+        trials_dest.write_text("prior ledger", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Committed trials ledger SHA-256 verification failed"):
+        field._publish_outputs_transactionally(
+            report_dest=report_dest,
+            trials_dest=trials_dest,
+            ledger_payload="replacement ledger",
+            expected_ledger_sha256=hashlib.sha256(b"expected ledger").hexdigest(),
+            build_report_text=lambda: "replacement report",
+            verify_git_before_commit=lambda _: None,
+        )
+
+    if existing_pair:
+        assert report_dest.read_text(encoding="utf-8") == "prior report"
+        assert trials_dest.read_text(encoding="utf-8") == "prior ledger"
+        assert set(tmp_path.iterdir()) == {report_dest, trials_dest}
+    else:
+        assert list(tmp_path.iterdir()) == []
+
+
 def test_snapshot_isolation_on_manifest_and_audio_mutations(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
