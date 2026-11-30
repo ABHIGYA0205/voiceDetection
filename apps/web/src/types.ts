@@ -305,5 +305,6 @@ export interface SystemReadiness {
   is_mock_detector: boolean;
   device?: string;
   config_hash?: string | null;
+  checkpoint_verified?: boolean;
   reason?: string;
 }

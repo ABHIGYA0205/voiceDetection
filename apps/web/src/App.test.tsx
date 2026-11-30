@@ -416,16 +416,16 @@ describe('VoiceShield Dashboard State Transitions & Rendering', () => {
 
     // Brand and Scope verification
     expect(screen.getByRole('heading', { level: 1, name: /VoiceShield/i })).toBeDefined();
-    expect(screen.getByText(/Local Microphone Advisory Demo/i)).toBeDefined();
-    expect(screen.getByText(/Local input only — does not capture cellular telephony/i)).toBeDefined();
+    expect(screen.getByRole('heading', { name: 'Live microphone' })).toBeDefined();
+    expect(screen.getByText(/cannot capture cellular calls/i)).toBeDefined();
 
     // Privacy Notice verification
     expect(screen.getByText(/PRIVACY NOTICE/i)).toBeDefined();
-    expect(screen.getByText(/never stored in your browser or on the server/i)).toBeDefined();
+    expect(screen.getByText(/may be temporarily spooled to disk/i)).toBeDefined();
 
     // Initial non-color accessible status badge
-    expect(screen.getByText(/\[\.\.\. INSUFFICIENT SPEECH\]/i)).toBeDefined();
-    expect(screen.getByText(/Insufficient Active Speech/i)).toBeDefined();
+    expect(screen.getByText('[... AWAITING AUDIO]')).toBeDefined();
+    expect(screen.getByText('Waiting for microphone audio')).toBeDefined();
 
     // Initial connection badges
     expect(screen.getByText(/Connection: disconnected/i)).toBeDefined();
@@ -447,6 +447,8 @@ describe('VoiceShield Dashboard State Transitions & Rendering', () => {
     render(<App />);
     expect((await screen.findByRole('alert')).textContent).toContain('READINESS UNAVAILABLE');
     expect(screen.getByText(/HTTP 500/i)).toBeDefined();
+    expect((screen.getByRole('button', { name: /Start Microphone Stream/i }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole('button', { name: /Retry connection/i })).toBeDefined();
   });
 
   it('transitions state on startStream user gesture and WebSocket handshake', async () => {
@@ -506,6 +508,68 @@ describe('VoiceShield Dashboard State Transitions & Rendering', () => {
 
     expect(screen.getByText(/Connection: connected/i)).toBeDefined();
     expect(screen.getByText(/Mic: recording/i)).toBeDefined();
+  });
+
+  it('releases the microphone and withholds a result after an unexpected disconnect', async () => {
+    render(<App />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Start Microphone Stream/i }));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    });
+    const socket = MockWebSocket.instances[0];
+    await act(async () => {
+      socket.simulateServerMessage({ type: 'session_started', session_id: 'test-session' });
+      socket.close();
+    });
+
+    expect(mockTracks[0].stop).toHaveBeenCalledOnce();
+    expect(MockAudioContext.instances[0].close).toHaveBeenCalledOnce();
+    expect(screen.getByRole('alert').textContent).toContain('disconnected before confirming');
+    expect(document.getElementById('raw-score-value')).toBeNull();
+    expect(document.getElementById('high-status-action-banner')).toBeNull();
+  });
+
+  it('stops a microphone granted after the user leaves the live analysis tab', async () => {
+    let grantPermission!: (stream: MediaStream) => void;
+    vi.mocked(navigator.mediaDevices.getUserMedia).mockImplementationOnce(
+      () => new Promise((resolve) => { grantPermission = resolve; })
+    );
+    render(<App />);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Start Microphone Stream/i }));
+    });
+    fireEvent.click(screen.getByRole('tab', { name: /File Audio Analysis/i }));
+    await act(async () => {
+      grantPermission({ getTracks: () => mockTracks } as unknown as MediaStream);
+    });
+
+    expect(mockTracks[0].stop).toHaveBeenCalledOnce();
+    expect(MockWebSocket.instances).toHaveLength(0);
+  });
+
+  it('validates files before upload and uses the server defaults unless overridden', async () => {
+    vi.mocked(fetch).mockImplementation(async (url) => {
+      if (url === '/api/v1/ready') {
+        return { ok: true, json: async () => ({ status: 'ready', is_mock_detector: false }) } as Response;
+      }
+      return { ok: false, status: 422, json: async () => ({ detail: { message: 'Test response' } }) } as Response;
+    });
+    await act(async () => { render(<App />); });
+    fireEvent.click(screen.getByRole('tab', { name: /File Audio Analysis/i }));
+    const fileInput = document.getElementById('audio-file-input') as HTMLInputElement;
+    const analyze = screen.getByRole('button', { name: /Analyze Audio File/i });
+
+    fireEvent.change(fileInput, { target: { files: [new File(['mp3'], 'clip.mp3')] } });
+    expect(screen.getByText('Choose a WAV or FLAC file.')).toBeDefined();
+    expect((analyze as HTMLButtonElement).disabled).toBe(true);
+
+    fireEvent.change(fileInput, { target: { files: [new File(['wav'], 'clip.wav')] } });
+    await act(async () => { fireEvent.click(analyze); });
+    expect(vi.mocked(fetch).mock.calls[1]?.[0]).toBe('/api/v1/analyze/file');
+
+    fireEvent.change(document.getElementById('threshold-input')!, { target: { value: '0.7' } });
+    await act(async () => { fireEvent.click(analyze); });
+    expect(vi.mocked(fetch).mock.calls[2]?.[0]).toBe('/api/v1/analyze/file?threshold=0.7');
   });
 
   it('renders high anomaly status with required Action Directive text', async () => {
@@ -1159,7 +1223,7 @@ describe('VoiceShield Dashboard State Transitions & Rendering', () => {
     expect(badge?.classList.contains('badge-insufficient_evidence')).toBe(true);
     expect(badge?.classList.contains('badge-low')).toBe(false);
     expect(badge?.classList.contains('badge-high')).toBe(false);
-    expect(screen.getByText(/\[\.\.\. INSUFFICIENT SPEECH\]/i)).toBeDefined();
+    expect(screen.getByText('[... INSUFFICIENT SPEECH]')).toBeDefined();
   });
 
   it('displays 0.000 for a real detector score of exactly 0.0', async () => {
@@ -1385,8 +1449,8 @@ describe('VoiceShield Dashboard State Transitions & Rendering', () => {
       fireEvent.click(fileTabBtn);
     });
 
-    expect(screen.getByText(/Click or select a WAV or FLAC file to analyze/i)).toBeDefined();
-    expect(screen.getByLabelText(/Window Hop Step/i)).toBeDefined();
+    expect(screen.getByRole('button', { name: /Upload audio file/i })).toBeDefined();
+    expect(screen.getByLabelText(/Window hop/i)).toBeDefined();
     expect(screen.getByLabelText(/Decision Threshold/i)).toBeDefined();
 
     // Switch back to stream tab
@@ -3966,8 +4030,8 @@ describe('VoiceShield Dashboard State Transitions & Rendering', () => {
         render(<App />);
       });
 
-      // Initial state is insufficient speech
-      expect(document.getElementById('current-status-box')?.textContent).toContain('[... INSUFFICIENT SPEECH]');
+      // An idle session is waiting for audio.
+      expect(document.getElementById('current-status-box')?.textContent).toContain('[... AWAITING AUDIO]');
       expect(document.getElementById('stream-verdict-permission-status')?.textContent).toContain('Withheld');
       expect(document.getElementById('high-status-action-banner')).toBeNull();
       expect(screen.queryByText('[✓ LOW ANOMALY]')).toBeNull();
@@ -4153,9 +4217,8 @@ describe('VoiceShield Dashboard State Transitions & Rendering', () => {
       expect(h1List[0].textContent).toContain('VoiceShield');
 
       // Stream tab active initially: has h2 for Live Stream
-      const streamH2 = screen.getByRole('heading', { level: 2 });
-      expect(streamH2.textContent).toBe('Live Microphone Stream Analysis');
-      expect(streamH2.className).toContain('sr-only');
+      const streamH2 = screen.getByRole('heading', { level: 2, name: 'Live microphone' });
+      expect(streamH2.textContent).toBe('Live microphone');
 
       // Check h3s exist in active stream panel
       const h3List = screen.getAllByRole('heading', { level: 3 });
@@ -4177,9 +4240,8 @@ describe('VoiceShield Dashboard State Transitions & Rendering', () => {
       expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
 
       // File tab active: has h2 for Offline File
-      const fileH2 = screen.getByRole('heading', { level: 2 });
-      expect(fileH2.textContent).toBe('Offline Audio File Analysis');
-      expect(fileH2.className).toContain('sr-only');
+      const fileH2 = screen.getByRole('heading', { level: 2, name: 'Analyze a recording' });
+      expect(fileH2.textContent).toBe('Analyze a recording');
 
       renderResult.unmount();
     });
