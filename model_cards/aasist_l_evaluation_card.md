@@ -3,9 +3,9 @@
 **Card Identifier**: `VoiceShield-EvalCard-AASIST-L-v0.1.1`<br>
 **Associated Model Card**: [`aasist_l_model_card.md`](./aasist_l_model_card.md)
 **Evaluation Standard**: ASVspoof 2019 Logical Access (LA) Protocol & VoiceShield M3 Benchmark Suite  
-**Status**: **PARTIAL — ENGINEERING VALIDATED; SCIENTIFIC BENCHMARK PENDING**
-**Card Version**: `1.0.1` (Truthful Baseline)<br>
-**Date**: October 2026  
+**Status**: **ASVSPOOF 2019 LA EER REPRODUCED**
+**Card Version**: `1.0.2`<br>
+**Date**: November 2026
 
 ---
 
@@ -17,7 +17,7 @@
 > - **Upstream Clova AI Reference**: Published ICASSP 2022 metrics are recorded for architectural baseline reference.  
 > - **Official checkpoint**: Acquisition and integrity verification of the official AASIST-L checkpoint are complete.
 > - **Engineering validation**: The real-checkpoint API, transport, CPU/MPS benchmark, browser, and stress-soak validation are complete.
-> - **Scientific evaluation status**: Official eval prerequisites were validated locally without inference: 71,237 protocol trials (7,355 bona fide and 63,882 spoof), 71,933 FLAC stems, zero missing files, and 696 permitted extras. A full scoring attempt was interrupted because of host memory pressure and is not evidence. Local EER, official min t-DCF, ROC-AUC, balanced accuracy, calibration, FPR/FNR, confidence intervals, and external/telephony performance remain not computed.
+> - **Scientific evaluation status**: The [completed VoiceShield run](../reports/asvspoof2019_la_reproduction.md) recorded **0.99% EER** on 71,237 trials (7,355 bona fide and 63,882 spoof). Modern-generator and telephony accuracy remain unmeasured.
 > - **Hardware profiling**: Real-checkpoint latency measurements are linked to the generated report artifact.
 
 ---
@@ -34,11 +34,24 @@
 
 ### 2.2 Runtime integrity controls and boundaries
 
-The v0.1.1 runner enforces the selected official protocol file rather than
+The reproduction runner enforces the selected official protocol file rather than
 creating new dataset splits. In canonical eval mode it requires exact class
 cardinality, unique protocol IDs, complete protocol-to-FLAC coverage, unique
 FLAC stems, supported labels, and scoring of protocol IDs only. Extra FLACs in
 the official archive are counted but are not scored.
+
+### 2.3 Resumable execution and CUDA evaluation foundation (v0.2.0 Phase 1)
+
+Phase 1 of v0.2.0 adds crash-safe, resumable evaluation (`--resume`, `--checkpoint-every`)
+and fail-closed CUDA support (`--device cuda`) to enable full scoring on interruption-prone
+environments such as Google Colab.
+
+- **Split Cardinalities**: Supported official partitions are evaluation (exactly 71,237 trials: 7,355 bona fide, 63,882 spoof) and development (exactly 24,844 trials: 2,548 bona fide, 22,296 spoof). Upstream ICASSP 2022 EER reference comparison (0.99%) is strictly **eval-only**; development scoring is supported for diagnostic verification but is never compared with 0.99%.
+- **Integrity Boundary**: Resumability and CUDA device selection do not validate model accuracy or alter benchmark formulas.
+- **Completeness Enforcement**: Release evidence (`raw_scores.txt`, `report.md`) is generated strictly when all trials for the selected split are fully scored.
+- **min t-DCF Status**: Official min t-DCF remains NOT COMPUTED and unimplemented.
+- **Predeclared Tolerance**: Numerical tolerance between CPU and CUDA inference is predeclared at $\text{atol}=10^{-4}, \text{rtol}=10^{-4}$; live equivalence remains **UNVERIFIED** until physical CUDA tests pass on real hardware.
+- **Hardware Prerequisites**: CUDA execution requires an external research-environment PyTorch build. Default project dependencies remain CPU-only.
 
 Train/dev/eval speaker separation and attack holdout are properties of the
 official ASVspoof protocol. This runner does not independently reconstruct
@@ -53,11 +66,11 @@ near-duplicate detection; no stronger leakage claim is made.
 
 | Metric | Upstream Published (Clova AI / ICASSP 2022) | VoiceShield Local Evaluation | Status | Report Artefact & Evidence |
 | :--- | :---: | :---: | :---: | :--- |
-| **Equal Error Rate (EER)** | **0.99%** (0.0099) | **NOT COMPUTED** | Pending full scoring | Upstream value only; no local comparison is claimed. |
+| **Equal Error Rate (EER)** | **0.99%** (0.0099) | **0.99%** | Matched upstream | [Completed run](../reports/asvspoof2019_la_reproduction.md). |
 | **Official min t-DCF** | **0.0309** | **NOT COMPUTED** | Not implemented by this runner | Requires official ASV scores, keys, priors, costs, and t-DCF implementation. |
-| **VoiceShield diagnostic normalized minDCF** | Not comparable | **NOT COMPUTED** | Pending full scoring | Not official min t-DCF and never compared with 0.0309. |
-| **Balanced Accuracy** | Not reported in pinned AASIST-L README | **NOT COMPUTED** | Pending full scoring | No upstream estimate is imputed. |
-| **ROC-AUC** | Not reported in pinned AASIST-L README | **NOT COMPUTED** | Pending full scoring | No upstream estimate is imputed. |
+| **VoiceShield diagnostic normalized minDCF** | Not comparable | **0.2615** | Diagnostic | Not official min t-DCF and never compared with 0.0309. |
+| **Balanced Accuracy** | Not reported in pinned AASIST-L README | **NOT COMPUTED** | Outside the completed run | — |
+| **ROC-AUC** | Not reported in pinned AASIST-L README | **NOT COMPUTED** | Outside the completed run | — |
 | **Brier Score** | Not reported upstream | **NOT COMPUTED** | Uncalibrated | Requires an identified fitted calibrator. |
 | **Expected Calibration Error (ECE)** | Not reported upstream | **NOT COMPUTED** | Uncalibrated | Requires an identified fitted calibrator. |
 

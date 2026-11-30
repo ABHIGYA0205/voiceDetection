@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from voiceshield.streaming.finalization import (
+    StreamingFinalizationResult,
+    finalize_streaming_verdict,
+)
 from voiceshield.streaming.policy import (
     DecisionState,
     ReasonCode,
@@ -27,8 +31,10 @@ __all__ = [
     "IngestResult",
     "ReasonCode",
     "StatefulResampler",
+    "StreamingFinalizationResult",
     "StreamingSession",
     "TemporalDecision",
     "TemporalDecisionPolicy",
     "WindowForInference",
+    "finalize_streaming_verdict",
 ]

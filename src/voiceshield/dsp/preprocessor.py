@@ -180,7 +180,7 @@ def load_audio(
         raise InvalidAudioValueError("Decoded float audio samples out of valid range [-1.0, 1.0].")
 
     # 6. Untouched pre-normalization quality measurement
-    pre_norm_quality = compute_quality_metrics(raw_samples)
+    pre_norm_quality = compute_quality_metrics(raw_samples, sample_rate=orig_sr)
 
     # 7. Deterministic multi-channel to mono conversion via arithmetic mean
     if orig_channels == 1:
@@ -201,7 +201,7 @@ def load_audio(
     resampled = np.ascontiguousarray(resampled, dtype=np.float32)
 
     # 10. Post-normalization quality measurement
-    post_norm_quality = compute_quality_metrics(resampled)
+    post_norm_quality = compute_quality_metrics(resampled, sample_rate=target_sr)
 
     duration = float(num_samples / orig_sr)
     metadata = AudioMetadata(

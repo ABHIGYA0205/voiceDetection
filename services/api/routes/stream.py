@@ -30,8 +30,17 @@ from voiceshield.dsp.exceptions import (
     InvalidAudioValueError,
     UnsupportedAudioError,
 )
+from voiceshield.dsp.quality import AudioQualityMetrics
+from voiceshield.dsp.reliability import (
+    InputReliabilityAssessment,
+    ReliabilityState,
+)
+from voiceshield.streaming.finalization import finalize_streaming_verdict
 from voiceshield.streaming.policy import ReasonCode
-from voiceshield.streaming.session import StreamingSession, WindowForInference
+from voiceshield.streaming.session import (
+    StreamingSession,
+    WindowForInference,
+)
 
 logger = logging.getLogger("voiceshield.api.stream")
 router = APIRouter(prefix="/api/v1", tags=["Streaming"])
@@ -165,6 +174,9 @@ class ServerWindowResult(BaseModel):
     raw_score: float | None = None
     calibrated_score: float | None = None
     decision: dict[str, Any]
+    input_reliability: InputReliabilityAssessment
+    quality_status: AudioQualityMetrics
+    abstain_reason: str | None = None
 
 
 def _safe_stream_audio_error(exc: AudioPreprocessingError) -> str:
@@ -198,6 +210,12 @@ class ServerStopAck(BaseModel):
     total_windows_dropped: int = 0
     status: str = "success"
     final_reason: str | None = None
+    reliable_window_count: int = 0
+    limited_reliability_window_count: int = 0
+    insufficient_reliability_window_count: int = 0
+    degraded_quality_window_count: int = 0
+    quality_origin_verdict_allowed: bool = False
+    final_decision_state: str = "insufficient_evidence"
 
 
 class ServerErrorEvent(BaseModel):
@@ -574,6 +592,16 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
                 if detector is None:
                     raise RuntimeError("VoiceShield detector is not initialized.")
 
+                if (
+                    not win.is_eligible
+                    or win.input_reliability.state != ReliabilityState.RELIABLE
+                    or not win.input_reliability.origin_verdict_allowed
+                ):
+                    raise RuntimeError(
+                        f"Attempted to dispatch non-reliable window {win.window_index} to detector "
+                        f"(is_eligible={win.is_eligible}, state={win.input_reliability.state})."
+                    )
+
                 output = await worker.execute(detector.predict, win.samples)
                 synth_score = float(output.synthetic_score)
 
@@ -581,7 +609,10 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
                     logger.info("Discarding inference result for closing session %s", session_id)
                     return
 
-                assert session is not None
+                if session is None:
+                    raise RuntimeError(
+                        f"Session {session_id} is uninitialized during inference completion."
+                    )
                 decision = session.complete_inference(
                     synthetic_score=synth_score,
                     window=win,
@@ -617,6 +648,9 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
                     raw_score=synth_score,
                     calibrated_score=None,
                     decision=decision.model_dump(),
+                    input_reliability=win.input_reliability,
+                    quality_status=win.quality_metrics,
+                    abstain_reason=None,
                 )
                 if not is_closing:
                     await websocket.send_json(result_event.model_dump())
@@ -709,18 +743,19 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
 
                 if cmd_data.get("type") == "stop":
                     logger.info("Session %s received stop command from client.", session_id)
-                    assert session is not None
+                    if session is None:
+                        raise RuntimeError(f"Session {session_id} is uninitialized on stop.")
                     new_eligible, new_abstentions = session.finalize()
 
                     # 1. Send immediate abstention events for any window completed during flush
-                    for imm in new_abstentions:
+                    for abstention in new_abstentions:
                         total_windows_evaluated += 1
                         abstained_event = ServerWindowResult(
                             session_id=session_id,
-                            window_index=imm.window_index,
-                            window_start_sec=imm.window_start_sec,
-                            window_end_sec=imm.window_end_sec,
-                            speech_seconds=imm.speech_seconds,
+                            window_index=abstention.window_index,
+                            window_start_sec=abstention.start_time,
+                            window_end_sec=abstention.end_time,
+                            speech_seconds=abstention.speech_seconds,
                             is_eligible=False,
                             synthetic_score=None,
                             uncalibrated_synthetic_score=None,
@@ -731,7 +766,10 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
                             operating_threshold_source="unvalidated_heuristic",
                             raw_score=None,
                             calibrated_score=None,
-                            decision=imm.model_dump(),
+                            decision=abstention.decision.model_dump(),
+                            input_reliability=abstention.input_reliability,
+                            quality_status=abstention.quality_metrics,
+                            abstain_reason=abstention.abstain_reason.value,
                         )
                         await websocket.send_json(abstained_event.model_dump())
 
@@ -749,18 +787,18 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
 
                     elapsed = asyncio.get_event_loop().time() - stream_start_time
 
-                    if had_model_inference_error:
-                        final_status = "error"
-                        final_reason = "model_inference_error"
-                    elif session.total_windows_generated == 0:
-                        final_status = "insufficient_evidence"
-                        final_reason = ReasonCode.INSUFFICIENT_CONTIGUOUS_AUDIO.value
-                    elif total_eligible_evaluated > 0:
-                        final_status = "success"
-                        final_reason = None
-                    else:
-                        final_status = "insufficient_evidence"
-                        final_reason = ReasonCode.INSUFFICIENT_SPEECH_DURATION.value
+                    finalization = finalize_streaming_verdict(
+                        total_windows_generated=session.total_windows_generated,
+                        limited_reliability_window_count=session.limited_reliability_window_count,
+                        degraded_quality_window_count=session.degraded_quality_window_count,
+                        total_eligible_evaluated=total_eligible_evaluated,
+                        policy_decision_state=session.temporal_policy.current_state,
+                        had_model_inference_error=had_model_inference_error,
+                    )
+                    final_status = finalization.status
+                    final_reason = finalization.final_reason
+                    final_decision_state = finalization.final_decision_state
+                    quality_origin_verdict_allowed = finalization.quality_origin_verdict_allowed
 
                     await websocket.send_json(
                         ServerStopAck(
@@ -771,6 +809,12 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
                             total_windows_dropped=session.total_windows_dropped,
                             status=final_status,
                             final_reason=final_reason,
+                            reliable_window_count=session.reliable_window_count,
+                            limited_reliability_window_count=session.limited_reliability_window_count,
+                            insufficient_reliability_window_count=session.insufficient_reliability_window_count,
+                            degraded_quality_window_count=session.degraded_quality_window_count,
+                            quality_origin_verdict_allowed=quality_origin_verdict_allowed,
+                            final_decision_state=final_decision_state,
                         ).model_dump()
                     )
                     await websocket.close(
@@ -899,15 +943,15 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
                     )
                     await websocket.send_json(quality_event.model_dump())
 
-                # 6. Handle immediate abstention decisions (insufficient speech)
-                for imm in ingest_res.immediate_decisions:
+                # 6. Handle immediate abstention decisions
+                for abstention in ingest_res.immediate_abstentions:
                     total_windows_evaluated += 1
                     abstained_event = ServerWindowResult(
                         session_id=session_id,
-                        window_index=imm.window_index,
-                        window_start_sec=imm.window_start_sec,
-                        window_end_sec=imm.window_end_sec,
-                        speech_seconds=imm.speech_seconds,
+                        window_index=abstention.window_index,
+                        window_start_sec=abstention.start_time,
+                        window_end_sec=abstention.end_time,
+                        speech_seconds=abstention.speech_seconds,
                         is_eligible=False,
                         synthetic_score=None,
                         uncalibrated_synthetic_score=None,
@@ -918,7 +962,10 @@ async def websocket_stream_endpoint(websocket: WebSocket) -> None:
                         operating_threshold_source="unvalidated_heuristic",
                         raw_score=None,
                         calibrated_score=None,
-                        decision=imm.model_dump(),
+                        decision=abstention.decision.model_dump(),
+                        input_reliability=abstention.input_reliability,
+                        quality_status=abstention.quality_metrics,
+                        abstain_reason=abstention.abstain_reason.value,
                     )
                     await websocket.send_json(abstained_event.model_dump())
 

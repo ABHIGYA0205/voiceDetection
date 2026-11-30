@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -78,6 +79,7 @@ def test_strict_official_cardinality_is_explicit(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(repro, "OFFICIAL_EVAL_COUNTS", miniature_counts)
     assert validate_protocol_cardinality(_trials(), strict_official=True) == miniature_counts
     assert OFFICIAL_EVAL_COUNTS == {"total": 71237, "bonafide": 7355, "spoof": 63882}
+    assert repro.OFFICIAL_DEV_COUNTS == {"total": 24844, "bonafide": 2548, "spoof": 22296}
 
 
 def test_stratified_smoke_selection_is_deterministic_and_two_class() -> None:
@@ -113,6 +115,19 @@ def test_production_parser_has_no_cardinality_bypass() -> None:
     assert "--allow-miniature-fixture" not in option_strings
 
 
+def test_production_parser_includes_resumable_and_cuda_options() -> None:
+    parser = build_parser()
+    option_strings = {option for action in parser._actions for option in action.option_strings}
+    assert "--resume" in option_strings
+    assert "--checkpoint-every" in option_strings
+    assert "--smoke-only" in option_strings
+    assert "--seed" in option_strings
+    assert "--device" in option_strings
+
+    device_action = next(a for a in parser._actions if "--device" in a.option_strings)
+    assert set(device_action.choices or []) == {"mps", "cpu", "cuda"}
+
+
 def test_eer_comparison_is_eval_only() -> None:
     matched_status, matched_diff = classify_eer_comparison(
         0.0099, split="eval", official_cardinality=True
@@ -136,7 +151,55 @@ def test_skipped_smoke_is_not_reported_as_passed() -> None:
     assert fields["{{ smoke_status }}"] == "SKIPPED"
     assert fields["{{ smoke_samples_count }}"] == "0"
     assert fields["{{ smoke_mean_bonafide_score }}"] == "NOT COMPUTED"
+    assert fields["{{ smoke_mean_spoof_score }}"] == "NOT COMPUTED"
     assert fields["{{ smoke_direction_aligned }}"] == "NOT COMPUTED"
+
+
+def test_normal_smoke_mapping_formats_both_bonafide_and_spoof_means() -> None:
+    diagnostics = {
+        "mean_bonafide_score": 1.234567,
+        "mean_spoof_score": -0.987654,
+        "samples_evaluated": 10,
+        "direction_aligned": True,
+        "bonafide_samples": 5,
+        "spoof_samples": 5,
+        "elapsed_seconds": 0.123,
+    }
+    fields = smoke_report_replacements(diagnostics, skipped=False)
+    assert fields["{{ smoke_mean_bonafide_score }}"] == "1.2346"
+    assert fields["{{ smoke_mean_spoof_score }}"] == "-0.9877"
+
+
+def test_smoke_report_replacements_cover_all_template_smoke_placeholders() -> None:
+    template_path = Path("reports/templates/asvspoof_reproduction_report_template.md")
+    template_text = template_path.read_text(encoding="utf-8")
+    template_smoke_placeholders = set(re.findall(r"\{\{\s*smoke_[^}]+\}\}", template_text))
+    assert template_smoke_placeholders, (
+        "Expected at least one {{ smoke_* }} placeholder in template"
+    )
+
+    skipped_mapping = smoke_report_replacements({}, skipped=True)
+    missing_skipped = template_smoke_placeholders - set(skipped_mapping.keys())
+    assert not missing_skipped, (
+        f"Skipped smoke mapping missing template placeholders: {missing_skipped}"
+    )
+
+    normal_mapping = smoke_report_replacements(
+        {
+            "samples_evaluated": 4,
+            "direction_aligned": True,
+            "mean_bonafide_score": 1.0,
+            "mean_spoof_score": -1.0,
+            "bonafide_samples": 2,
+            "spoof_samples": 2,
+            "elapsed_seconds": 0.05,
+        },
+        skipped=False,
+    )
+    missing_normal = template_smoke_placeholders - set(normal_mapping.keys())
+    assert not missing_normal, (
+        f"Normal smoke mapping missing template placeholders: {missing_normal}"
+    )
 
 
 def test_command_provenance_quotes_paths_with_spaces() -> None:
@@ -157,6 +220,12 @@ def test_report_renderer_rejects_unresolved_placeholders() -> None:
     assert render_report_template("value={{ value }}", {"{{ value }}": "ok"}) == "value=ok"
     with pytest.raises(ValueError, match="Unresolved report template"):
         render_report_template("value={{ missing }}", {})
+    with pytest.raises(
+        ValueError,
+        match=r"Unresolved report template placeholders: \['\{\{ alpha \}\}', '\{\{ beta \}\}']",
+    ) as exc_info:
+        render_report_template("multi={{ beta }} and {{ alpha }}", {})
+    assert "Unresolved report template placeholders" in str(exc_info.value)
 
 
 def test_report_template_and_script_are_fail_closed() -> None:

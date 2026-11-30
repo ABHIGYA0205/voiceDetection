@@ -21,13 +21,13 @@ accuracy.
 | Advisory product engineering | **Released** | Local microphone and authorized file analysis, real-time advisory scoring, mixed-evidence reporting, and fail-closed validation are included in v0.1.1. |
 | Official AASIST-L checkpoint execution | **Validated** | Checkpoint identity and integrity checks passed, and real-checkpoint latency was measured on Apple M3 CPU and MPS. |
 | ASVspoof 2019 LA prerequisites | **Passed** | The official evaluation protocol contains 71,237 unique trials: 7,355 bona fide and 63,882 spoof. All protocol IDs have matching audio; 696 permitted extra FLAC files are ignored. |
-| Full ASVspoof 2019 LA baseline | **Pending** | No complete 71,237-trial score set or locally reproduced EER has been accepted as evidence. |
+| Full ASVspoof 2019 LA baseline | **Reproduced** | **0.99% EER** across 71,237 trials with the official AASIST-L checkpoint at commit `f67383a`. See the [reproduction evidence](reports/asvspoof2019_la_reproduction.md). |
 | Official min t-DCF | **Not computed** | The current reproduction runner does not implement the official ASVspoof min t-DCF calculation. Its generic normalized minDCF is not a substitute. |
 | Calibration and modern-generator accuracy | **Not established** | Scores remain uncalibrated, thresholds remain operating heuristics, and broad reliability across modern TTS, voice cloning, languages, codecs, noise, and replay has not been demonstrated. |
 
 The [upstream AASIST results](https://github.com/clovaai/aasist/blob/a04c9863f63d44471dde8a6abcb3b082b07cd1d1/README.md)
 report **0.99% EER** and **0.0309 min t-DCF** for AASIST-L on ASVspoof 2019 LA.
-Those are upstream reference values, not reproduced VoiceShield results.
+VoiceShield reproduced the EER on the official evaluation split.
 
 ### What changed in v0.1.1
 
@@ -296,11 +296,12 @@ uv run voiceshield-eval \
 ```
 
 Key capabilities and scientific guardrails:
-- **Connected-Component Partitioning**: Dataset splits are atomic connected components across declared `speaker_id`, `source_utterance_id`, and declared exact `sha256` checksum links. Holdout constraints operate on whole components. Split ratios currently apply to atomic component counts rather than exact record counts because components cannot be divided. Declared SHA-256 equality is used for component grouping and duplicate detection; the code does not yet verify audio files against declared checksums and does not perform acoustic near-duplicate detection.
+- **Connected-Component Partitioning**: Dataset splits are atomic connected components across declared `speaker_id`, `source_utterance_id`, and declared exact `sha256` checksum links. Holdout constraints operate on whole components. Split ratios currently apply to atomic component counts rather than exact record counts because components cannot be divided. The splitter groups duplicates by declared SHA-256 and leaves acoustic near-duplicate checks to corpus preparation. The field benchmark verifies audio files against the declared checksums.
 - **Strict Score Ingestion**: Preserves exact `0.0` detection scores without Boolean fallback; strictly rejects duplicate IDs, empty values, Boolean types, non-numeric values, and NaN/Inf scores.
 - **Complete Score Coverage by Default**: Default evaluation requires 100% complete score coverage across all unique manifest sample IDs. Unknown score IDs are refused. Partial evaluation requires explicit opt-in (`--allow-partial-scores`) and is prominently flagged in reports.
 - **Threshold-Selection Isolation**: Decision thresholds are selected on `dev` split only (or on `train` split only when no dev split is present); test splits and unassigned mixtures are never used for threshold optimization.
 - **Fail-Closed Calibration**: Raw/softmax scores are uncalibrated and do not produce Brier scores, Expected Calibration Error (ECE), or reliability diagrams without an identified, fitted calibrator artifact. Calibration metrics and reliability plots are unavailable through the high-level evaluator until an identified calibrator artifact loader is implemented.
+- **Held-out metrics**: Reports include results per manifest split and surface the test split when present.
 - **Discrimination Metrics**: Linear-interpolated Equal Error Rate (EER), ROC-AUC, PR-AUC, minDCF with configurable costs ($C_{\text{miss}}, C_{\text{fa}}$) and prior $P_{\text{target}}$, operating FPR at target TPR levels (90%, 95%, 99%).
 - **Operating Point Metrics**: Confusion matrix (TP, FP, TN, FN), Precision, Recall, Specificity, F1 Score, and Balanced Accuracy.
 - **Clustered Bootstrap Inference**: 95% confidence intervals clustered by speaker ID or source utterance to prevent overconfident standard errors from repeated speakers.
@@ -309,3 +310,37 @@ Key capabilities and scientific guardrails:
 - **Latency Profiling**: Median (p50), 95th percentile (p95), mean latency, and Real-Time Factor (RTF).
 - **Publication-Quality Artifacts**: Auto-generates Markdown summary tables, machine-readable `metrics.csv`, and figures (`roc_curve.png`, `score_distributions.png`).
 
+The [field benchmark](docs/field_benchmark.md) runs labeled WAV/FLAC audio through
+the upload and streaming cores and compares alert policies on a held-out test set.
+
+---
+
+## 10. Rights-Governed Corpus Planning
+
+Corpus use fails closed through the reviewed registry, evidence, and recommendation layers. Stage C4-A adds a strictly non-authorizing ASVspoof 5 public-source clarification packet. It records 19 small legal, metadata, and documentation captures without including or acquiring corpus audio, protocol archives, checkpoints, or model weights.
+
+ASVspoof 5 remains `planned` / `pending`, with no allowed purpose. The packet clarifies the official ODC-By database layer and the public CC BY 4.0 statement for bona fide audio while keeping spoof-content rights, exact attack-model/output terms, privacy and voice rights, partition uniformity, qualified review, and continuing challenge-rule scope unresolved. Its disposition is still `defer_pending_conditions`.
+
+Validate the packet, capture manifest, frozen C2/C3 inputs, and unchanged registry offline:
+
+```bash
+make validate-asvspoof5-rights
+```
+
+The full findings and original maintainer-question draft are in [`docs/asvspoof5_rights_clarification.md`](docs/asvspoof5_rights_clarification.md). The draft was subsequently sent after explicit user review, but no authoritative response or rights approval has been recorded. Do not accept terms, acquire data, or infer evaluation permission from the clarification packet.
+
+---
+
+## 11. Noise and Fuzzy-Recording Reliability Gate
+
+Obvious energetic noise must not become a HIGH synthetic-speech advisory merely because the energy VAD treats it as active or a model emits a high raw score. VoiceShield now computes conservative spectral entropy, flatness, centroid, zero-crossing, frame-energy variability, and crest-factor diagnostics before inference.
+
+Stationary noise-like, extreme tonal, and impulse-dominated windows are marked `limited`, never passed to the detector, and emit null scores and logits. Uploaded files and live streams share the same gate. Any limited window forces whole-file aggregation to `limited_reliability` / `uncertain`, never LOW or HIGH.
+
+The regression suite uses fixed-seed procedural noise only—no external corpus, user recording, checkpoint, or model output—and includes an adversarial detector that would return 0.999 if called:
+
+```bash
+make test-noise-robustness
+```
+
+These deterministic thresholds close a known false-HIGH path but are not calibrated accuracy claims and do not cover every noise, codec, language, microphone, or mixed-speech condition. See [`docs/noise_robustness.md`](docs/noise_robustness.md) for the exact thresholds, tests, and limitations.
