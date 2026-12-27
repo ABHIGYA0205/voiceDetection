@@ -20,6 +20,7 @@ import torch.nn.functional as F
 
 from voiceshield.core.device import get_device
 from voiceshield.models.base import BaseDetector, DetectorOutput
+from voiceshield.models.calibration import ScoreCalibrator
 from voiceshield.models.provenance import ModelProvenance
 from voiceshield.models.registry import (
     CheckpointIntegrityError,
@@ -128,6 +129,8 @@ class AASISTLDetector(BaseDetector):
         preferred_device: str | None = None,
         fallback_to_cpu: bool = True,
         threshold: float = DEFAULT_THRESHOLD,
+        temperature: float = 1.0,
+        calibrator: ScoreCalibrator | None = None,
         _instantiated_model: torch.nn.Module | None = None,
     ) -> None:
         """Initialize AASIST-L detector.
@@ -140,9 +143,15 @@ class AASISTLDetector(BaseDetector):
             preferred_device: 'cuda', 'mps', 'cpu', or None to read environment.
             fallback_to_cpu: Whether to gracefully fall back to CPU if preferred device fails (MPS only).
             threshold: Decision threshold for suspected synthetic classification.
+            temperature: Softmax temperature scaling (> 0; 1.0 preserves raw uncalibrated softmax).
+            calibrator: Optional fitted ScoreCalibrator for calibrated probability output.
             _instantiated_model: Internal parameter for unit-testing shape/control-flow with mocks.
         """
+        if temperature <= 0.0:
+            raise ValueError(f"temperature must be positive, got {temperature}")
         self.threshold = threshold
+        self.temperature = float(temperature)
+        self.calibrator = calibrator
         self.fallback_to_cpu = fallback_to_cpu
         self.device = get_device(preferred=preferred_device, fallback_to_cpu=self.fallback_to_cpu)
         self.checkpoint_path = Path(checkpoint_path) if checkpoint_path else DEFAULT_CHECKPOINT_PATH
@@ -448,13 +457,20 @@ class AASISTLDetector(BaseDetector):
         # Index 0: spoof (synthetic)
         # Index 1: bonafide (authentic)
         logits_cpu = logits.detach().cpu()
-        probs = F.softmax(logits_cpu, dim=-1)
+        probs = F.softmax(logits_cpu / self.temperature, dim=-1)
 
         results: list[DetectorOutput] = []
         for i in range(batch_size):
             logit_spoof = float(logits_cpu[i, 0].item())
             logit_bonafide = float(logits_cpu[i, 1].item())
-            prob_spoof = float(probs[i, 0].item())
+            if self.calibrator is not None:
+                prob_spoof = self.calibrator.calibrate_logits(logit_spoof, logit_bonafide)
+                score_is_calibrated = True
+                threshold_source = "fitted_calibrator"
+            else:
+                prob_spoof = float(probs[i, 0].item())
+                score_is_calibrated = False
+                threshold_source = "unvalidated_heuristic"
 
             results.append(
                 DetectorOutput.from_scores(
@@ -466,8 +482,8 @@ class AASISTLDetector(BaseDetector):
                     device_used=self.device.type,
                     model_id=self.provenance.model_id,
                     operating_threshold=self.threshold,
-                    operating_threshold_source="unvalidated_heuristic",
-                    score_is_calibrated=False,
+                    operating_threshold_source=threshold_source,
+                    score_is_calibrated=score_is_calibrated,
                     metadata={
                         "model_id": self.provenance.model_id,
                         "provenance_status": self.provenance.provenance_status,
@@ -477,6 +493,7 @@ class AASISTLDetector(BaseDetector):
                         "upstream_repo": self.provenance.upstream_repository,
                         "upstream_commit": self.provenance.upstream_commit,
                         "label_mapping": {"0": "spoof", "1": "bonafide"},
+                        "temperature": self.temperature,
                         "fallback_used": fallback_used,
                         "model_provenance": self.provenance.model_dump(),
                     },

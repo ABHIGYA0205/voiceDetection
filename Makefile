@@ -1,4 +1,4 @@
-.PHONY: help setup lint format-check format typecheck test test-python test-web test-noise-robustness api api-mock web benchmark benchmark-quick validate-asvspoof5-rights check-all audit-license audit-python audit-npm package-check clean
+.PHONY: help setup lint format-check format typecheck test test-python test-web test-noise-robustness api api-product api-mock web benchmark benchmark-quick validate-asvspoof5-rights check-all audit-license audit-python audit-npm package-check clean
 
 UV ?= $(shell which uv 2>/dev/null || echo "$$HOME/.local/bin/uv")
 PYTHON ?= $(shell command -v python3.11 2>/dev/null || echo "/opt/homebrew/bin/python3.11")
@@ -15,6 +15,7 @@ help:
 	@echo "  make test-web    - Run React/TypeScript test suite"
 	@echo "  make test-noise-robustness - Run procedural false-HIGH prevention tests"
 	@echo "  make api         - Start FastAPI dev server (real mode; requires weights/AASIST-L.pth)"
+	@echo "  make api-product - Start FastAPI dev server with configs/product.yaml (adaptive VAD + gain conditioning)"
 	@echo "  make api-mock    - Start FastAPI dev server with mock weights for test/UI demo"
 	@echo "  make web         - Start React Vite frontend dev server"
 	@echo "  make benchmark   - Run full M3 benchmark suite including 10-minute soak test"
@@ -65,6 +66,9 @@ test-noise-robustness:
 
 api:
 	$(UV) run uvicorn services.api.main:app --reload --host 127.0.0.1 --port 8000
+
+api-product:
+	VOICESHIELD_CONFIG_PATH=configs/product.yaml $(UV) run uvicorn services.api.main:app --reload --host 127.0.0.1 --port 8000
 
 api-mock:
 	VOICESHIELD_MOCK_MODEL=true $(UV) run uvicorn services.api.main:app --reload --host 127.0.0.1 --port 8000

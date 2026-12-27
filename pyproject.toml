@@ -146,6 +146,7 @@ module = [
     "sklearn.*",
     "matplotlib.*",
     "torchaudio.*",
+    "transformers.*",
     "license_expression",
 ]
 ignore_missing_imports = true
@@ -159,6 +160,7 @@ ignore_errors = true
 [[tool.mypy.overrides]]
 module = [
     "voiceshield.models.aasist_adapter",
+    "voiceshield.models.factory",
     "voiceshield.pipeline.cli",
     "services.api.main",
     "tests.test_aasist_adapter",

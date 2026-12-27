@@ -127,6 +127,18 @@ def validate_runtime_model_provenance(app_state: Any) -> ModelProvenance:
                     "Custom mode requires custom_unverified provenance with checkpoint_verified=False.",
                     error_code="DETECTOR_NOT_LOADED",
                 )
+        elif expected_model_id == "hf/wav2vec2-deepfake":
+            if prov.provenance_status != "ssl_pretrained":
+                raise ModelIntegrityError(
+                    "SSL Wav2Vec2 mode requires ssl_pretrained provenance.",
+                    error_code="DETECTOR_NOT_LOADED",
+                )
+        elif expected_model_id == "ensemble/aasist-wav2vec2":
+            if prov.provenance_status != "ensemble_verified":
+                raise ModelIntegrityError(
+                    "Ensemble mode requires ensemble_verified provenance.",
+                    error_code="DETECTOR_NOT_LOADED",
+                )
 
     return prov
 

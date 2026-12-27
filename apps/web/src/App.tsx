@@ -1640,6 +1640,8 @@ export const App: React.FC = () => {
     insufficient: 0,
     degraded: 0,
   });
+  const [micLevelDb, setMicLevelDb] = useState<number | null>(null);
+  const [micLevelPercent, setMicLevelPercent] = useState<number>(0);
 
   // File Analysis State
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -1657,6 +1659,7 @@ export const App: React.FC = () => {
   const workletNodeRef = useRef<AudioWorkletNode | null>(null);
   const silentGainRef = useRef<GainNode | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const sessionStartedRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
   const stopSentRef = useRef<boolean>(false);
   const stopTimerRef = useRef<number | null>(null);
@@ -1788,6 +1791,7 @@ export const App: React.FC = () => {
       stopAudioCapture();
       const ws = wsRef.current;
       wsRef.current = null;
+      sessionStartedRef.current = false;
       stopSentRef.current = false;
       if (ws && ws.readyState !== WebSocket.CLOSED) {
         try {
@@ -1800,6 +1804,8 @@ export const App: React.FC = () => {
       if (mountedRef.current) {
         setRecordingState('idle');
         setConnectionState('disconnected');
+        setMicLevelDb(null);
+        setMicLevelPercent(0);
       }
     }
   }, [stopAudioCapture]);
@@ -1971,6 +1977,7 @@ export const App: React.FC = () => {
         if (currentSocket()) failStream('The detector did not start the microphone session in time.');
       }, 12000);
 
+      sessionStartedRef.current = false;
       ws.onopen = () => {
         if (!currentSocket()) return;
         setRecordingState('recording');
@@ -1990,7 +1997,31 @@ export const App: React.FC = () => {
       };
 
       workletNode.port.onmessage = (event: MessageEvent<ArrayBuffer>) => {
-        if (!currentSocket() || !started || stopSentRef.current || ws.readyState !== WebSocket.OPEN) return;
+        if (event.data instanceof ArrayBuffer && event.data.byteLength >= 2) {
+          const view = new Int16Array(event.data);
+          let sumSq = 0;
+          for (let i = 0; i < view.length; i++) {
+            const norm = view[i] / 32768;
+            sumSq += norm * norm;
+          }
+          const rms = Math.sqrt(sumSq / view.length);
+          const db = rms > 1e-6 ? 20 * Math.log10(rms) : -60;
+          const clampedDb = Math.max(-60, Math.min(0, db));
+          const pct = Math.round(((clampedDb + 60) / 60) * 100);
+          if (mountedRef.current) {
+            setMicLevelDb(clampedDb);
+            setMicLevelPercent(pct);
+          }
+        }
+        if (
+          !currentSocket() ||
+          !started ||
+          !sessionStartedRef.current ||
+          stopSentRef.current ||
+          ws.readyState !== WebSocket.OPEN
+        ) {
+          return;
+        }
         try {
           ws.send(event.data);
         } catch {
@@ -2020,6 +2051,7 @@ export const App: React.FC = () => {
               return;
             }
             started = true;
+            sessionStartedRef.current = true;
             if (connectTimerRef.current !== null) {
               window.clearTimeout(connectTimerRef.current);
               connectTimerRef.current = null;
@@ -2812,6 +2844,27 @@ export const App: React.FC = () => {
                 </h3>
 
                 <div className="metrics-list">
+                  <div className="metric-row">
+                    <span className="metric-name">Mic Input Level</span>
+                    <div className="mic-level-wrap" id="mic-level-meter">
+                      <div className="mic-level-bar-track" aria-hidden="true">
+                        <div
+                          className={`mic-level-bar-fill ${
+                            micLevelPercent > 90
+                              ? 'mic-level-hot'
+                              : micLevelPercent >= 25
+                              ? 'mic-level-ok'
+                              : 'mic-level-low'
+                          }`}
+                          style={{ width: `${micLevelPercent}%` }}
+                        />
+                      </div>
+                      <span className="metric-status">
+                        {micLevelDb !== null ? `${micLevelDb.toFixed(0)} dBFS` : 'Idle'}
+                      </span>
+                    </div>
+                  </div>
+
                   <div className="metric-row">
                     <span className="metric-name">Active Speech in Window</span>
                     <span

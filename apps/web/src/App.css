@@ -694,6 +694,38 @@ body {
   color: var(--accent-amber, #8a5a14);
 }
 
+.mic-level-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.mic-level-bar-track {
+  width: 96px;
+  height: 8px;
+  border-radius: 9999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.mic-level-bar-fill {
+  height: 100%;
+  border-radius: 9999px;
+  transition: width 0.08s linear;
+}
+
+.mic-level-low {
+  background: #64748b;
+}
+
+.mic-level-ok {
+  background: var(--accent-emerald, #10b981);
+}
+
+.mic-level-hot {
+  background: var(--accent-red, #ef4444);
+}
+
 /* ========================================================================= */
 /* Rolling Timeline Section                                                  */
 /* ========================================================================= */

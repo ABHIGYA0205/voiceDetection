@@ -34,11 +34,9 @@ from voiceshield.config.schema import VoiceShieldConfig
 from voiceshield.core.device import resolve_device_status
 from voiceshield.core.schema import Disclaimers
 from voiceshield.models import (
-    AASIST_L_DEFAULT_CONFIG,
-    AASISTLDetector,
     CheckpointError,
+    create_detector,
 )
-from voiceshield.vendor.aasist import AASISTModel
 
 logger = logging.getLogger("voiceshield.api")
 
@@ -116,10 +114,6 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # 3. Detector initialization using effective configuration
     checkpoint_path = Path(effective_config.model.checkpoint_path)
     model_id = effective_config.model.model_id
-    preferred_device = effective_config.model.device_preferred
-    fallback_to_cpu = effective_config.model.fallback_to_cpu
-    operating_threshold = effective_config.temporal_policy.threshold_high
-
     force_mock = os.getenv("VOICESHIELD_MOCK_MODEL", "false").lower() in ("true", "1", "yes")
 
     app.state.is_mock_detector = False
@@ -131,29 +125,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             "Initializing VoiceShield with mock AASIST-L architecture weights "
             "(VOICESHIELD_MOCK_MODEL=true; mock mode active for tests/UI demo only)..."
         )
-        mock_raw = AASISTModel(AASIST_L_DEFAULT_CONFIG)
-        app.state.detector = AASISTLDetector(
-            _instantiated_model=mock_raw,
-            model_id="mock/aasist-l",
-            preferred_device=preferred_device,
-            fallback_to_cpu=fallback_to_cpu,
-            threshold=operating_threshold,
-        )
+        app.state.detector = create_detector(effective_config, force_mock=True)
         app.state.is_mock_detector = True
     else:
         logger.info(
-            "Initializing AASIST-L detector (model_id=%s) from: %s",
+            "Initializing VoiceShield detector (model_id=%s, architecture=%s) from: %s",
             model_id,
+            effective_config.model.architecture,
             checkpoint_path,
         )
         try:
-            app.state.detector = AASISTLDetector(
-                checkpoint_path=checkpoint_path,
-                model_id=model_id,
-                preferred_device=preferred_device,
-                fallback_to_cpu=fallback_to_cpu,
-                threshold=operating_threshold,
-            )
+            app.state.detector = create_detector(effective_config, force_mock=False)
             app.state.is_mock_detector = False
         except CheckpointError as exc:
             logger.error("Checkpoint error initializing detector: %s", exc)
@@ -162,7 +144,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             app.state.is_mock_detector = False
         except Exception as exc:
             logger.error("Unexpected error loading detector: %s", exc)
-            app.state.model_load_error = f"Error loading checkpoint {checkpoint_path}: {exc}"
+            app.state.model_load_error = f"Error loading detector {model_id}: {exc}"
             app.state.detector = None
             app.state.is_mock_detector = False
 

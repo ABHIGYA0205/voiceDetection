@@ -1,0 +1,65 @@
+# VoiceShield Product-Ready Configuration (v2)
+# Optimized for real-world microphones, short clips, and responsive streaming.
+#
+# Key upgrades over configs/default.yaml:
+# - Adaptive spectral VAD (handles quiet laptop/mobile mics down to -30 dBFS
+#   while rejecting steady broadband fan/room noise).
+# - Peak-safe linear DC removal + target-RMS gain conditioning before inference.
+# - Short-file evaluation enabled (clips under 3.0s are evaluated with padding).
+# - Faster real-time response: 3.0s window, 0.5s hop, 2-of-3 elevation, EWMA alpha 0.45.
+# - Softmax temperature scaling (T=1.5) to reduce overconfident saturation on out-of-domain audio.
+#
+# Optional SSL / Ensemble upgrade (best cross-domain accuracy against modern neural TTS):
+#   1. Install transformers in your environment: `uv pip install transformers`
+#   2. Set model_id: "ensemble/aasist-wav2vec2", architecture: "ensemble"
+#      (or model_id: "hf/wav2vec2-deepfake", architecture: "wav2vec2_ssl")
+#      and ssl_model_source: "MelodyMachine/Deepfake-audio-detection-V2"
+
+audio:
+  sample_rate: 16000
+  channels: 1
+  dtype: "float32"
+  normalize_range:
+    - -1.0
+    - 1.0
+
+windowing:
+  window_seconds: 3.0
+  hop_seconds: 0.5
+  min_speech_seconds: 0.6
+  energy_threshold: 0.006
+  allow_short_files: true
+  vad_method: "adaptive_spectral"
+  enable_gain_normalization: true
+
+model:
+  model_id: "clovaai/aasist-l"
+  architecture: "aasist_l"
+  checkpoint_path: "models/weights/AASIST-L.pth"
+  device_preferred: "mps"
+  fallback_to_cpu: true
+  temperature: 1.5
+
+temporal_policy:
+  threshold_high: 0.65
+  threshold_low: 0.35
+  smoothing_method: "ewma"
+  ewma_alpha: 0.45
+  median_window_size: 3
+  elevation_n: 2
+  elevation_m: 3
+  hysteresis_consecutive_drops: 2
+  timing_gap_threshold_seconds: 0.25
+
+evaluation:
+  dcf:
+    c_miss: 1.0
+    c_fa: 10.0
+    p_target: 0.05
+  target_tpr_levels:
+    - 0.90
+    - 0.95
+    - 0.99
+  bootstrap_iterations: 500
+  bootstrap_ci_level: 0.95
+  ece_num_bins: 10

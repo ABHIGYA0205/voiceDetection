@@ -100,6 +100,14 @@ class WindowingConfig(StrictFrozenConfigModel):
         default=False,
         description="Evaluate short uploads with model padding after checking the original speech and audio quality.",
     )
+    vad_method: Literal["energy", "adaptive_spectral"] = Field(
+        default="energy",
+        description="Voice activity detector method ('energy' or 'adaptive_spectral').",
+    )
+    enable_gain_normalization: bool = Field(
+        default=False,
+        description="Apply linear peak-safe DC removal and target-RMS gain conditioning before VAD/inference.",
+    )
 
     @field_validator("window_seconds", "hop_seconds", "min_speech_seconds", "energy_threshold")
     @classmethod
@@ -130,13 +138,21 @@ class WindowingConfig(StrictFrozenConfigModel):
 class ModelConfig(StrictFrozenConfigModel):
     """Acoustic detector model architecture and hardware execution parameters."""
 
-    model_id: Literal["clovaai/aasist-l", "custom/aasist-l"] = Field(
+    model_id: Literal[
+        "clovaai/aasist-l",
+        "custom/aasist-l",
+        "hf/wav2vec2-deepfake",
+        "ensemble/aasist-wav2vec2",
+    ] = Field(
         default="clovaai/aasist-l",
-        description="Configured model identity: 'clovaai/aasist-l' (official) or 'custom/aasist-l' (unverified custom).",
+        description=(
+            "Configured model identity: 'clovaai/aasist-l' (official), 'custom/aasist-l', "
+            "'hf/wav2vec2-deepfake' (SSL Wav2Vec2), or 'ensemble/aasist-wav2vec2'."
+        ),
     )
-    architecture: Literal["aasist_l"] = Field(
+    architecture: Literal["aasist_l", "wav2vec2_ssl", "ensemble"] = Field(
         default="aasist_l",
-        description="Supported model architecture identifier (strictly 'aasist_l').",
+        description="Supported model architecture identifier ('aasist_l', 'wav2vec2_ssl', or 'ensemble').",
     )
     checkpoint_path: str = Field(
         default="models/weights/AASIST-L.pth",
@@ -148,13 +164,47 @@ class ModelConfig(StrictFrozenConfigModel):
     fallback_to_cpu: bool = Field(
         default=True, description="Gracefully fall back to CPU if preferred device unavailable."
     )
+    ssl_model_source: str | None = Field(
+        default=None,
+        description="Optional HuggingFace model repo or local directory for wav2vec2_ssl/ensemble modes.",
+    )
+    calibrator_path: str | None = Field(
+        default=None,
+        description="Optional path to a fitted JSON ScoreCalibrator artifact.",
+    )
+    temperature: float = Field(
+        default=1.0,
+        gt=0.0,
+        description="Softmax temperature scaling (> 0; 1.0 keeps raw uncalibrated softmax).",
+    )
+    ensemble_ssl_weight: float = Field(
+        default=0.70,
+        gt=0.0,
+        description="Weight assigned to the SSL detector in ensemble log-odds fusion.",
+    )
+    ensemble_aasist_weight: float = Field(
+        default=0.30,
+        gt=0.0,
+        description="Weight assigned to AASIST-L in ensemble log-odds fusion.",
+    )
+
+    @field_validator("temperature", "ensemble_ssl_weight", "ensemble_aasist_weight")
+    @classmethod
+    def validate_finite_model_floats(cls, v: float, info: Any) -> float:
+        return _check_finite(v, info.field_name)
 
     @field_validator("model_id")
     @classmethod
     def validate_model_id(cls, v: str) -> str:
-        if v not in ("clovaai/aasist-l", "custom/aasist-l"):
+        valid = (
+            "clovaai/aasist-l",
+            "custom/aasist-l",
+            "hf/wav2vec2-deepfake",
+            "ensemble/aasist-wav2vec2",
+        )
+        if v not in valid:
             raise ValueError(
-                f"Configured model_id must be 'clovaai/aasist-l' or 'custom/aasist-l', got {v!r}. "
+                f"Configured model_id must be one of {valid}, got {v!r}. "
                 "('mock/aasist-l' is an explicit runtime/testing switch and cannot be configured in YAML)."
             )
         return v
@@ -310,12 +360,34 @@ class VoiceShieldConfig(StrictFrozenConfigModel):
 
     def compute_hash(self) -> str:
         """Compute deterministic SHA-256 hash of this configuration."""
-        # Preserve the recorded identity of configurations that use the original windowing path.
-        config = self.model_dump(
-            exclude=None
-            if self.windowing.allow_short_files
-            else {"windowing": {"allow_short_files"}}
-        )
+        # Preserve the recorded identity of configurations that use the original defaults.
+        windowing_excludes: set[str] = set()
+        if not self.windowing.allow_short_files:
+            windowing_excludes.add("allow_short_files")
+        if self.windowing.vad_method == "energy":
+            windowing_excludes.add("vad_method")
+        if not self.windowing.enable_gain_normalization:
+            windowing_excludes.add("enable_gain_normalization")
+
+        model_excludes: set[str] = set()
+        if self.model.ssl_model_source is None:
+            model_excludes.add("ssl_model_source")
+        if self.model.calibrator_path is None:
+            model_excludes.add("calibrator_path")
+        if self.model.temperature == 1.0:
+            model_excludes.add("temperature")
+        if self.model.ensemble_ssl_weight == 0.70:
+            model_excludes.add("ensemble_ssl_weight")
+        if self.model.ensemble_aasist_weight == 0.30:
+            model_excludes.add("ensemble_aasist_weight")
+
+        exclude_map: dict[str, set[str]] = {}
+        if windowing_excludes:
+            exclude_map["windowing"] = windowing_excludes
+        if model_excludes:
+            exclude_map["model"] = model_excludes
+
+        config = self.model_dump(exclude=exclude_map if exclude_map else None)
         canonical_json = json.dumps(
             config,
             sort_keys=True,

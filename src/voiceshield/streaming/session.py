@@ -10,6 +10,7 @@ import numpy as np
 from pydantic import BaseModel, Field, model_validator
 
 from voiceshield.config.schema import VoiceShieldConfig
+from voiceshield.dsp.conditioning import condition_audio_window
 from voiceshield.dsp.exceptions import (
     AudioDecodingError,
     CorruptAudioError,
@@ -37,7 +38,7 @@ from voiceshield.streaming.resampler import (
     validate_and_decode_pcm,
 )
 from voiceshield.streaming.ring_buffer import AudioRingBuffer
-from voiceshield.streaming.vad import BaseVAD, EnergyVAD
+from voiceshield.streaming.vad import AdaptiveSpectralVAD, BaseVAD, EnergyVAD
 
 
 class AudioQualityFlags(BaseModel):
@@ -189,9 +190,12 @@ class StreamingSession:
         self.min_speech_seconds: float = self.config.windowing.min_speech_seconds
 
         # Replaceable VAD
-        self.vad: BaseVAD = vad or EnergyVAD(
-            energy_threshold=self.config.windowing.energy_threshold
-        )
+        if vad is not None:
+            self.vad: BaseVAD = vad
+        elif self.config.windowing.vad_method == "adaptive_spectral":
+            self.vad = AdaptiveSpectralVAD()
+        else:
+            self.vad = EnergyVAD(energy_threshold=self.config.windowing.energy_threshold)
 
         # Canonical sample-grid window scheduler with 10.0-second bounded capacity
         capacity_samples = max(self.window_samples * 2, self.sample_rate * 10)
@@ -360,8 +364,13 @@ class StreamingSession:
             tuple[WindowForInference | None, StreamingAbstention | None]: Exactly one of
             the two elements is non-None.
         """
-        metrics = compute_quality_metrics(lw.samples, sample_rate=self.sample_rate)
-        speech_sec = self.vad.compute_speech_duration(lw.samples, self.sample_rate)
+        window_samples = (
+            condition_audio_window(lw.samples)
+            if self.config.windowing.enable_gain_normalization
+            else lw.samples
+        )
+        metrics = compute_quality_metrics(window_samples, sample_rate=self.sample_rate)
+        speech_sec = self.vad.compute_speech_duration(window_samples, self.sample_rate)
         reliability = assess_input_reliability(
             metrics=metrics,
             active_speech_seconds=speech_sec,
@@ -399,7 +408,7 @@ class StreamingSession:
             win = WindowForInference(
                 window_index=lw.window_index,
                 continuity_segment_id=lw.continuity_segment_id,
-                samples=lw.samples,
+                samples=window_samples,
                 start_time=lw.start_time,
                 end_time=lw.end_time,
                 speech_seconds=speech_sec,

@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, model_validator
 from voiceshield.config.overrides import apply_config_overrides
 from voiceshield.config.schema import VoiceShieldConfig
 from voiceshield.core.schema import Disclaimers
+from voiceshield.dsp.conditioning import condition_audio_window
 from voiceshield.dsp.exceptions import (
     AudioDecodingError,
     AudioDurationLimitError,
@@ -38,7 +39,7 @@ from voiceshield.streaming.policy import (
     TemporalDecision,
     TemporalDecisionPolicy,
 )
-from voiceshield.streaming.vad import EnergyVAD
+from voiceshield.streaming.vad import AdaptiveSpectralVAD, BaseVAD, EnergyVAD
 
 logger = logging.getLogger(__name__)
 
@@ -608,12 +609,21 @@ def evaluate_audio(
     effective_min_speech = effective_window_cfg.min_speech_seconds
     vad_energy_thresh = effective_window_cfg.energy_threshold
     vad_subframe_sec = getattr(effective_window_cfg, "subframe_duration_seconds", 0.02)
-    vad = EnergyVAD(
-        energy_threshold=vad_energy_thresh,
-        subframe_duration_seconds=vad_subframe_sec,
-    )
+    vad: BaseVAD
+    if effective_window_cfg.vad_method == "adaptive_spectral":
+        vad = AdaptiveSpectralVAD()
+    else:
+        vad = EnergyVAD(
+            energy_threshold=vad_energy_thresh,
+            subframe_duration_seconds=vad_subframe_sec,
+        )
     # File-level total active speech calculated over the full canonical waveform for reporting
-    total_active_speech = round(vad.compute_speech_duration(waveform, target_sr), 2)
+    vad_waveform = (
+        condition_audio_window(waveform)
+        if effective_window_cfg.enable_gain_normalization
+        else waveform
+    )
+    total_active_speech = round(vad.compute_speech_duration(vad_waveform, target_sr), 2)
 
     # 4. Canonical window scheduler
     window_samples = effective_window_cfg.window_samples(target_sr)
@@ -714,7 +724,11 @@ def evaluate_audio(
     # 6. Evaluate each logical window synchronously without drop semantics
     windows: list[WindowResult] = []
     for lw in logical_windows:
-        chunk = lw.samples
+        chunk = (
+            condition_audio_window(lw.samples)
+            if effective_window_cfg.enable_gain_normalization
+            else lw.samples
+        )
         start_sec = lw.start_time
         end_sec = lw.end_time
         chunk_quality = compute_quality_metrics(chunk, sample_rate=target_sr)

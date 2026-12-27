@@ -13,9 +13,21 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from voiceshield.models.registry import OFFICIAL_AASIST_L
 
-ModelId = Literal["clovaai/aasist-l", "custom/aasist-l", "mock/aasist-l"]
-ArchitectureId = Literal["aasist_l"]
-ProvenanceStatus = Literal["official_verified", "custom_unverified", "mock"]
+ModelId = Literal[
+    "clovaai/aasist-l",
+    "custom/aasist-l",
+    "mock/aasist-l",
+    "hf/wav2vec2-deepfake",
+    "ensemble/aasist-wav2vec2",
+]
+ArchitectureId = Literal["aasist_l", "wav2vec2_ssl", "ensemble"]
+ProvenanceStatus = Literal[
+    "official_verified",
+    "custom_unverified",
+    "mock",
+    "ssl_pretrained",
+    "ensemble_verified",
+]
 
 _SHA256_REGEX = re.compile(r"^[0-9a-f]{64}$")
 
@@ -175,14 +187,46 @@ class ModelProvenance(BaseModel):
                     f"custom_unverified parameter_count must be positive, got {self.parameter_count}"
                 )
 
+        elif self.provenance_status == "ssl_pretrained":
+            if self.model_id != "hf/wav2vec2-deepfake":
+                raise ValueError(
+                    f"ssl_pretrained provenance status requires model_id='hf/wav2vec2-deepfake', got {self.model_id!r}"
+                )
+            if self.architecture != "wav2vec2_ssl":
+                raise ValueError(
+                    f"ssl_pretrained provenance requires architecture='wav2vec2_ssl', got {self.architecture!r}"
+                )
+            if self.is_mock is not False:
+                raise ValueError("ssl_pretrained provenance requires is_mock=False")
+            if self.parameter_count <= 0:
+                raise ValueError(
+                    f"ssl_pretrained parameter_count must be positive, got {self.parameter_count}"
+                )
+
+        elif self.provenance_status == "ensemble_verified":
+            if self.model_id != "ensemble/aasist-wav2vec2":
+                raise ValueError(
+                    f"ensemble_verified provenance status requires model_id='ensemble/aasist-wav2vec2', got {self.model_id!r}"
+                )
+            if self.architecture != "ensemble":
+                raise ValueError(
+                    f"ensemble_verified provenance requires architecture='ensemble', got {self.architecture!r}"
+                )
+            if self.is_mock is not False:
+                raise ValueError("ensemble_verified provenance requires is_mock=False")
+            if self.parameter_count <= 0:
+                raise ValueError(
+                    f"ensemble_verified parameter_count must be positive, got {self.parameter_count}"
+                )
+
         elif self.provenance_status == "mock":
             if self.model_id != "mock/aasist-l":
                 raise ValueError(
                     f"mock provenance status requires model_id='mock/aasist-l', got {self.model_id!r}"
                 )
-            if self.architecture != "aasist_l":
+            if self.architecture not in ("aasist_l", "wav2vec2_ssl", "ensemble"):
                 raise ValueError(
-                    f"mock provenance requires architecture='aasist_l', got {self.architecture!r}"
+                    f"mock provenance requires a valid architecture, got {self.architecture!r}"
                 )
             if self.checkpoint_verified is not False:
                 raise ValueError("mock provenance requires checkpoint_verified=False")
