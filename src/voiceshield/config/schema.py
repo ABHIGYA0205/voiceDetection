@@ -33,6 +33,10 @@ class AudioConfig(StrictFrozenConfigModel):
         default=(-1.0, 1.0),
         description="Normalization bounds for audio samples.",
     )
+    allow_compressed_formats: bool = Field(
+        default=False,
+        description="Allow compressed uploads (.mp3, .m4a, .ogg, .webm, .aac) transcoded via ffmpeg.",
+    )
 
     @field_validator("sample_rate")
     @classmethod
@@ -361,6 +365,10 @@ class VoiceShieldConfig(StrictFrozenConfigModel):
     def compute_hash(self) -> str:
         """Compute deterministic SHA-256 hash of this configuration."""
         # Preserve the recorded identity of configurations that use the original defaults.
+        audio_excludes: set[str] = set()
+        if not self.audio.allow_compressed_formats:
+            audio_excludes.add("allow_compressed_formats")
+
         windowing_excludes: set[str] = set()
         if not self.windowing.allow_short_files:
             windowing_excludes.add("allow_short_files")
@@ -382,6 +390,8 @@ class VoiceShieldConfig(StrictFrozenConfigModel):
             model_excludes.add("ensemble_aasist_weight")
 
         exclude_map: dict[str, set[str]] = {}
+        if audio_excludes:
+            exclude_map["audio"] = audio_excludes
         if windowing_excludes:
             exclude_map["windowing"] = windowing_excludes
         if model_excludes:

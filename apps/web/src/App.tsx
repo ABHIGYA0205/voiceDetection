@@ -1685,11 +1685,17 @@ export const App: React.FC = () => {
               data.model_loaded === false) {
             throw new Error('The API did not return a valid detector readiness response.');
           }
+          const supportedExtensions = Array.isArray(data.supported_extensions)
+            ? (data.supported_extensions as unknown[]).filter(
+                (ext): ext is string => typeof ext === 'string' && ext.startsWith('.')
+              )
+            : undefined;
           setReadiness({
             status: 'ready',
             is_mock_detector: data.is_mock_detector,
             device: typeof data.device === 'string' ? data.device : undefined,
             checkpoint_verified: data.checkpoint_verified === true,
+            supported_extensions: supportedExtensions && supportedExtensions.length > 0 ? supportedExtensions : undefined,
           });
           setIsMockDetector(data.is_mock_detector);
           return true;
@@ -2307,11 +2313,31 @@ export const App: React.FC = () => {
     }
   };
 
+  const supportedExtensions = (
+    readiness.supported_extensions && readiness.supported_extensions.length > 0
+      ? readiness.supported_extensions
+      : ['.wav', '.flac']
+  ).map((ext) => ext.toLowerCase());
+
+  const allowsCompressedFormats = supportedExtensions.some(
+    (ext) => ext !== '.wav' && ext !== '.flac'
+  );
+
+  const fileInputAccept = allowsCompressedFormats
+    ? `${supportedExtensions.join(',')},audio/*`
+    : '.wav,.flac,audio/wav,audio/flac';
+
   const selectAudioFile = (file: File): void => {
     setFileResult(null);
-    if (!/\.(wav|flac)$/i.test(file.name)) {
+    const lowerName = file.name.toLowerCase();
+    const isSupportedExt = supportedExtensions.some((ext) => lowerName.endsWith(ext));
+    if (!isSupportedExt) {
       setSelectedFile(null);
-      setFileError('Choose a WAV or FLAC file.');
+      setFileError(
+        allowsCompressedFormats
+          ? `Choose a supported audio file (${supportedExtensions.map((e) => e.slice(1).toUpperCase()).join(', ')}).`
+          : 'Choose a WAV or FLAC file.'
+      );
     } else if (file.size === 0 || file.size > MAX_AUDIO_FILE_BYTES) {
       setSelectedFile(null);
       setFileError(file.size === 0 ? 'The audio file is empty.' : 'Choose an audio file no larger than 25 MB.');
@@ -3061,11 +3087,15 @@ export const App: React.FC = () => {
               >
                 {selectedFile ? 'Choose another file' : 'Choose audio file'}
               </button>
-              <p className="file-dropzone-hint">or drop a WAV or FLAC file here · up to 25 MB and 5 minutes</p>
+              <p className="file-dropzone-hint">
+                {allowsCompressedFormats
+                  ? 'or drop a WAV, FLAC, MP3, M4A, OGG, WebM, or AAC file here · up to 25 MB and 5 minutes'
+                  : 'or drop a WAV or FLAC file here · up to 25 MB and 5 minutes'}
+              </p>
               <input
                 id="audio-file-input"
                 type="file"
-                accept=".wav,.flac,audio/wav,audio/flac"
+                accept={fileInputAccept}
                 hidden
                 disabled={isFileAnalyzing}
                 onChange={(e) => {

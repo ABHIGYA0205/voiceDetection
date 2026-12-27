@@ -306,5 +306,6 @@ export interface SystemReadiness {
   device?: string;
   config_hash?: string | null;
   checkpoint_verified?: boolean;
+  supported_extensions?: string[];
   reason?: string;
 }

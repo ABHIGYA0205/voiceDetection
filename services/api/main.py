@@ -25,7 +25,13 @@ from services.api.resource_admission import (
     AtomicAdmissionController,
     FileUploadAdmissionMiddleware,
 )
-from services.api.routes.analyze_file import router as analyze_router
+from services.api.routes.analyze_file import (
+    COMPRESSED_EXTENSIONS,
+    SUPPORTED_EXTENSIONS,
+)
+from services.api.routes.analyze_file import (
+    router as analyze_router,
+)
 from services.api.routes.stream import router as stream_router
 from voiceshield import __version__
 from voiceshield.config.loader import load_config
@@ -312,6 +318,16 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
         detector = request.app.state.detector
         actual_device = detector.device.type if hasattr(detector, "device") else "cpu"
         stored_hash = getattr(request.app.state, "effective_config_hash", None)
+        effective_cfg = getattr(request.app.state, "effective_config", None)
+        allow_compressed = bool(
+            isinstance(effective_cfg, VoiceShieldConfig)
+            and effective_cfg.audio.allow_compressed_formats
+        )
+        supported_extensions = sorted(
+            SUPPORTED_EXTENSIONS | COMPRESSED_EXTENSIONS
+            if allow_compressed
+            else SUPPORTED_EXTENSIONS
+        )
 
         return {
             "status": "ready",
@@ -321,6 +337,7 @@ def create_app(config_path: str | Path | None = None) -> FastAPI:
             "is_mock_detector": getattr(request.app.state, "is_mock_detector", False),
             "device": actual_device,
             "config_hash": stored_hash,
+            "supported_extensions": supported_extensions,
             "model_id": prov.model_id,
             "provenance_status": prov.provenance_status,
             "checkpoint_verified": prov.checkpoint_verified,

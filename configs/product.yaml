@@ -21,6 +21,7 @@ audio:
   normalize_range:
     - -1.0
     - 1.0
+  allow_compressed_formats: true
 
 windowing:
   window_seconds: 3.0

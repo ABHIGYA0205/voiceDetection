@@ -1,0 +1,31 @@
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    image: voiceshield-api:latest
+    environment:
+      VOICESHIELD_CONFIG_PATH: ${VOICESHIELD_CONFIG_PATH:-configs/product.yaml}
+      VOICESHIELD_DEVICE: ${VOICESHIELD_DEVICE:-cpu}
+      VOICESHIELD_CORS_ORIGINS: ${VOICESHIELD_CORS_ORIGINS:-*}
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./models/weights:/app/models/weights:ro
+      - hf_cache:/root/.cache/huggingface
+    restart: unless-stopped
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+    image: voiceshield-web:latest
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "8080:80"
+    restart: unless-stopped
+
+volumes:
+  hf_cache:

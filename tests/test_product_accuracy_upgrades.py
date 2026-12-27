@@ -319,3 +319,67 @@ def test_product_config_evaluates_short_quiet_mic_clip_and_streams() -> None:
     win = session.pop_pending_window()
     assert win is not None
     assert win.is_eligible is True
+
+
+# ---------------------------------------------------------------------------
+# 6. Compressed Audio Uploads & Readiness Supported Extensions Tests
+# ---------------------------------------------------------------------------
+def test_readiness_supported_extensions_and_mp3_upload_in_product_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import shutil
+    import subprocess
+
+    from fastapi.testclient import TestClient
+
+    from services.api.main import create_app
+
+    monkeypatch.setenv("VOICESHIELD_MOCK_MODEL", "true")
+
+    # 1. Default config exposes only lossless WAV/FLAC
+    default_app = create_app(config_path="configs/default.yaml")
+    with TestClient(default_app) as client:
+        ready = client.get("/api/v1/ready")
+        assert ready.status_code == 200
+        assert ready.json()["supported_extensions"] == [".flac", ".wav"]
+
+    # 2. Product config exposes compressed extensions as well
+    product_app = create_app(config_path="configs/product.yaml")
+    with TestClient(product_app) as client:
+        ready = client.get("/api/v1/ready")
+        assert ready.status_code == 200
+        exts = ready.json()["supported_extensions"]
+        assert ".wav" in exts
+        assert ".flac" in exts
+        assert ".mp3" in exts
+        assert ".m4a" in exts
+        assert ".ogg" in exts
+
+        # Unsupported non-audio extension still rejected with 415
+        bad_resp = client.post(
+            "/api/v1/analyze/file",
+            files={"file": ("notes.txt", b"hello world", "text/plain")},
+        )
+        assert bad_resp.status_code == 415
+
+        # Real MP3 upload transcoded via ffmpeg when ffmpeg is available
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if ffmpeg_bin is not None:
+            sig = _make_speech_like_signal(duration_sec=3.5, target_rms=0.08)
+            wav_path = tmp_path / "sample.wav"
+            mp3_path = tmp_path / "sample.mp3"
+            sf.write(wav_path, sig, 16000, format="WAV", subtype="PCM_16")
+            subprocess.run(
+                [ffmpeg_bin, "-y", "-i", str(wav_path), "-b:a", "128k", str(mp3_path)],
+                check=True,
+                capture_output=True,
+            )
+            mp3_resp = client.post(
+                "/api/v1/analyze/file",
+                files={"file": ("sample.mp3", mp3_path.read_bytes(), "audio/mpeg")},
+            )
+            assert mp3_resp.status_code == 200, mp3_resp.text
+            payload = mp3_resp.json()
+            assert payload["status"] == "success"
+            assert payload["reliable_window_count"] >= 1
+            assert payload["metadata"]["transcoded_from"] == ".mp3"

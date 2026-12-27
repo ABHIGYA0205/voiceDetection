@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import io
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import urllib.parse
 from pathlib import Path
 from typing import Annotated
@@ -30,6 +34,63 @@ router = APIRouter(prefix="/api/v1", tags=["Analysis"])
 # Constraints
 MAX_AUDIO_SECONDS = 300.0  # 5 minutes
 SUPPORTED_EXTENSIONS = {".wav", ".flac"}
+COMPRESSED_EXTENSIONS = {".mp3", ".m4a", ".ogg", ".webm", ".aac"}
+
+
+def _find_ffmpeg() -> str | None:
+    """Locate ffmpeg executable across PATH and standard macOS/Linux locations."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def transcode_compressed_to_wav(content: bytes, extension: str) -> bytes:
+    """Transcode compressed audio bytes to 16 kHz mono 16-bit PCM WAV using ffmpeg."""
+    ffmpeg_bin = _find_ffmpeg()
+    if not ffmpeg_bin:
+        raise RuntimeError(
+            "Compressed audio decoding requires 'ffmpeg' to be installed on the server. "
+            "Upload WAV/FLAC or install ffmpeg (e.g. `brew install ffmpeg`)."
+        )
+
+    # M4A/MP4 containers often place the moov atom at the end of the file, requiring seekable input.
+    with tempfile.NamedTemporaryFile(suffix=extension, delete=True) as tmp:
+        tmp.write(content)
+        tmp.flush()
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                tmp.name,
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-f",
+                "wav",
+                "-acodec",
+                "pcm_s16le",
+                "pipe:1",
+            ],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    if proc.returncode != 0 or not proc.stdout:
+        err = proc.stderr.decode("utf-8", errors="ignore").strip()
+        raise ValueError(
+            f"Failed to decode compressed {extension.upper()} audio: {err or 'corrupt or unsupported stream'}"
+        )
+    return proc.stdout
 
 
 def sanitize_filename(filename: str | None) -> str:
@@ -131,16 +192,26 @@ async def analyze_audio_file(
     clean_name = sanitize_filename(raw_filename)
     extension = Path(clean_name).suffix.lower()
 
-    # 1. Type validation (WAV/FLAC only)
-    if extension not in SUPPORTED_EXTENSIONS:
+    # 1. Type validation (WAV/FLAC by default; compressed formats allowed when configured)
+    allowed_extensions = (
+        SUPPORTED_EXTENSIONS | COMPRESSED_EXTENSIONS
+        if effective_cfg.audio.allow_compressed_formats
+        else SUPPORTED_EXTENSIONS
+    )
+    if extension not in allowed_extensions:
+        supported_label = (
+            "WAV, FLAC, MP3, M4A, OGG, WebM, and AAC"
+            if effective_cfg.audio.allow_compressed_formats
+            else "WAV and FLAC"
+        )
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             detail=ApiErrorDetail(
                 error_code="UNSUPPORTED_MEDIA_TYPE",
-                message=f"Unsupported file format '{extension}'. VoiceShield accepts WAV and FLAC files.",
+                message=f"Unsupported file format '{extension}'. VoiceShield accepts {supported_label} files.",
                 details={
                     "filename": clean_name,
-                    "supported_extensions": list(SUPPORTED_EXTENSIONS),
+                    "supported_extensions": sorted(allowed_extensions),
                 },
             ).model_dump(),
         )
@@ -168,6 +239,30 @@ async def analyze_audio_file(
             ).model_dump(),
         )
 
+    # Transcode compressed formats to 16 kHz mono WAV when enabled
+    audio_payload = content
+    if extension in COMPRESSED_EXTENSIONS:
+        try:
+            audio_payload = transcode_compressed_to_wav(content, extension)
+        except RuntimeError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=ApiErrorDetail(
+                    error_code="AUDIO_TRANSCODER_UNAVAILABLE",
+                    message=str(exc),
+                    details={"filename": clean_name},
+                ).model_dump(),
+            ) from exc
+        except (ValueError, subprocess.TimeoutExpired) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=ApiErrorDetail(
+                    error_code="AUDIO_PROCESSING_ERROR",
+                    message=str(exc),
+                    details={"filename": clean_name},
+                ).model_dump(),
+            ) from exc
+
     # 3. Use the detector validated by the shared runtime integrity contract.
     detector = request.app.state.detector
 
@@ -185,7 +280,7 @@ async def analyze_audio_file(
     try:
         result = await worker.execute(
             evaluate_audio,
-            source=io.BytesIO(content),
+            source=io.BytesIO(audio_payload),
             detector=detector,
             config=request_config,
             file_name=clean_name,
@@ -221,5 +316,8 @@ async def analyze_audio_file(
                 details={"filename": clean_name},
             ).model_dump(),
         )
+
+    if extension in COMPRESSED_EXTENSIONS:
+        result.metadata["transcoded_from"] = extension
 
     return result
