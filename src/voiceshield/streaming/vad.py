@@ -199,7 +199,7 @@ class AdaptiveSpectralVAD(BaseVAD):
         power = (spec.real**2 + spec.imag**2) + 1e-12
         freqs = np.fft.rfftfreq(subframe_samples, d=1.0 / sample_rate)
 
-        speech_band_mask = (freqs >= 300.0) & (freqs <= 3400.0)
+        speech_band_mask = (freqs >= 100.0) & (freqs <= 3400.0)
         total_power = np.sum(power, axis=1)
         speech_band_power = np.sum(power[:, speech_band_mask], axis=1)
         speech_band_ratio = speech_band_power / total_power

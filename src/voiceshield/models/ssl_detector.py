@@ -27,7 +27,8 @@ from voiceshield.models.provenance import ModelProvenance
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SSL_MODEL_SOURCE = "MelodyMachine/Deepfake-audio-detection-V2"
+DEFAULT_SSL_MODEL_SOURCE = "garystafford/wav2vec2-deepfake-voice-detector"
+DEFAULT_SSL_LOCAL_CACHE_DIR = Path("models/weights/garystafford-wav2vec2")
 DEFAULT_SSL_MAX_SAMPLES = 64000  # 4.0 seconds @ 16 kHz
 
 _SPOOF_LABEL_TOKENS = ("fake", "spoof", "synthetic", "ai", "deepfake", "generated", "clone")
@@ -137,10 +138,19 @@ class Wav2Vec2DeepfakeDetector(BaseDetector):
                     "Install it with: uv pip install transformers safetensors"
                 ) from exc
 
-            logger.info("Loading SSL deepfake detector from %s", self.model_source)
+            resolved_source = self.model_source
+            resolved_local_only = local_files_only
+            if (
+                resolved_source == DEFAULT_SSL_MODEL_SOURCE
+                and (DEFAULT_SSL_LOCAL_CACHE_DIR / "config.json").is_file()
+            ):
+                resolved_source = str(DEFAULT_SSL_LOCAL_CACHE_DIR)
+                resolved_local_only = True
+
+            logger.info("Loading SSL deepfake detector from %s", resolved_source)
             self.model = AutoModelForAudioClassification.from_pretrained(
-                self.model_source,
-                local_files_only=local_files_only,
+                resolved_source,
+                local_files_only=resolved_local_only,
             )
             raw_id2label = getattr(getattr(self.model, "config", None), "id2label", None)
             self.spoof_index, self.bonafide_index = resolve_spoof_bonafide_indices(raw_id2label)

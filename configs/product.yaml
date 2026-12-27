@@ -9,11 +9,10 @@
 # - Faster real-time response: 3.0s window, 0.5s hop, 2-of-3 elevation, EWMA alpha 0.45.
 # - Softmax temperature scaling (T=1.5) to reduce overconfident saturation on out-of-domain audio.
 #
-# Optional SSL / Ensemble upgrade (best cross-domain accuracy against modern neural TTS):
-#   1. Install transformers in your environment: `uv pip install transformers`
-#   2. Set model_id: "ensemble/aasist-wav2vec2", architecture: "ensemble"
-#      (or model_id: "hf/wav2vec2-deepfake", architecture: "wav2vec2_ssl")
-#      and ssl_model_source: "MelodyMachine/Deepfake-audio-detection-V2"
+# Active model: garystafford/wav2vec2-deepfake-voice-detector (315M Wav2Vec2-Large SSL)
+# Trained on YouTube real speech vs modern neural TTS (ElevenLabs, Kokoro, Hume AI, Polly, etc.).
+# Loads automatically from local cache `models/weights/garystafford-wav2vec2` when present,
+# or downloads from HuggingFace Hub on first run (requires `uv pip install transformers safetensors`).
 
 audio:
   sample_rate: 16000
@@ -33,8 +32,9 @@ windowing:
   enable_gain_normalization: true
 
 model:
-  model_id: "clovaai/aasist-l"
-  architecture: "aasist_l"
+  model_id: "hf/wav2vec2-deepfake"
+  architecture: "wav2vec2_ssl"
+  ssl_model_source: "garystafford/wav2vec2-deepfake-voice-detector"
   checkpoint_path: "models/weights/AASIST-L.pth"
   device_preferred: "mps"
   fallback_to_cpu: true
