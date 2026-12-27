@@ -13,13 +13,32 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg libsndfile1 \
     && rm -rf /var/lib/apt/lists/*
 
+# Install CPU-only PyTorch wheels first so pip skips ~2.5 GB of unused NVIDIA CUDA libraries
+RUN pip install --upgrade pip \
+    && pip install --index-url https://download.pytorch.org/whl/cpu \
+        "torch>=2.14.1,<2.15.0" \
+        "torchaudio>=2.11.0,<2.12.0"
+
+# Pre-install runtime dependencies in a cached layer before copying application source
 COPY pyproject.toml README.md ./
+RUN pip install \
+        "numpy>=1.26.0,<2.3.0" \
+        "scipy>=1.13.0" \
+        "soundfile>=0.12.1" \
+        "pydantic>=2.6.0" \
+        "pyyaml>=6.0.1" \
+        "fastapi>=0.110.0" \
+        "uvicorn[standard]>=0.28.0" \
+        "python-multipart>=0.0.9" \
+        "httpx>=0.27.0" \
+        transformers \
+        safetensors
+
 COPY src ./src
 COPY services ./services
 COPY configs ./configs
 
-RUN pip install --upgrade pip \
-    && pip install . transformers safetensors
+RUN pip install --no-deps .
 
 EXPOSE 8000
 
