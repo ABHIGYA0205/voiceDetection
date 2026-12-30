@@ -89,9 +89,10 @@ benchmark-quick:
 validate-asvspoof5-rights:
 	$(UV) run --frozen python scripts/validate_asvspoof5_rights_clarification.py
 
+# CVE-2026-137940 (pillow ImageMath) has no fixed release and is unreachable; see ci.yml.
 audit-python:
 	$(UV) export --frozen --all-extras --all-groups --no-emit-project --output-file "$${TMPDIR:-/tmp}/voiceshield-requirements.txt"
-	$(UV) run --frozen pip-audit --disable-pip --require-hashes --requirement "$${TMPDIR:-/tmp}/voiceshield-requirements.txt"
+	$(UV) run --frozen pip-audit --disable-pip --require-hashes --ignore-vuln CVE-2026-137940 --requirement "$${TMPDIR:-/tmp}/voiceshield-requirements.txt"
 
 audit-npm:
 	cd apps/web && npm audit --audit-level=low

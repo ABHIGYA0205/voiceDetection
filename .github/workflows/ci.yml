@@ -101,7 +101,10 @@ jobs:
           uv run --frozen python scripts/check_package_metadata.py
           uv run --frozen python scripts/check_licenses.py
           uv export --frozen --all-extras --all-groups --no-emit-project --output-file "$RUNNER_TEMP/voiceshield-requirements.txt"
-          uv run --frozen pip-audit --disable-pip --require-hashes --requirement "$RUNNER_TEMP/voiceshield-requirements.txt"
+          # CVE-2026-137940: pillow ImageMath division crash, no fixed release as of 2026-12-31.
+          # pillow is only a matplotlib dependency here and ImageMath is never used.
+          # Remove this exception (here and in the Makefile) once pillow ships a fix.
+          uv run --frozen pip-audit --disable-pip --require-hashes --ignore-vuln CVE-2026-137940 --requirement "$RUNNER_TEMP/voiceshield-requirements.txt"
       - name: Verify tracked tree is unchanged
         run: |
           set -euo pipefail

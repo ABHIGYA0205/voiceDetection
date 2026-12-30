@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.check_licenses import check_expression, python_license
+from scripts.check_licenses import ALLOWED, check_expression, python_license
 from scripts.check_package_metadata import forbidden_paths
 
 ROOT = Path(__file__).parents[1]
@@ -175,6 +175,14 @@ def test_dependabot_and_workflows_are_pinned_and_read_only() -> None:
     security = (ROOT / ".github/workflows/security.yml").read_text()
     assert 'cron: "17 3 * * 1"' in security
     assert "pull-requests: read" in security
+
+
+def test_dependency_review_and_local_license_allowlists_match() -> None:
+    workflow = (ROOT / ".github/workflows/dependency-review.yml").read_text()
+    match = re.search(r"allow-licenses: (.+)", workflow)
+    assert match is not None
+    # The local gate also lists the bare exception symbol its SPDX parser emits.
+    assert set(match.group(1).strip().split(",")) == ALLOWED - {"LLVM-exception"}
 
 
 def test_checkpoint_boundary_contains_pinned_source_facts() -> None:
