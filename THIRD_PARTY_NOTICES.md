@@ -31,7 +31,8 @@ distributed with this repository.
 
 - `garystafford/wav2vec2-deepfake-voice-detector`: Apache-2.0.
 - `nii-yamagishilab/mms-300m-anti-deepfake`: CC BY-NC-SA 4.0, National Institute of Informatics.
-  Non-commercial use only; product deployment needs a separate licence.
+  Built on `facebook/mms-300m`: CC BY-NC 4.0, Meta. Non-commercial use only; product deployment
+  needs a separate licence from NII and may also need permission from Meta.
 
 ## Datasets and user audio
 

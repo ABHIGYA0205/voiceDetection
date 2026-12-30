@@ -61,7 +61,8 @@ NII_ANTIDEEPFAKE_MMS_300M = SSLCheckpointSpec(
     commercial_use_permitted=False,
     rights_note=(
         "CC BY-NC-SA 4.0: non-commercial research and evaluation only. Obtain a separate "
-        "licence from the National Institute of Informatics before any product deployment."
+        "licence from the National Institute of Informatics before any product deployment. The "
+        "base model, facebook/mms-300m, is CC BY-NC 4.0, so Meta's permission may also be needed."
     ),
 )
 

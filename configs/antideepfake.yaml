@@ -15,6 +15,7 @@
 #
 # LICENCE: CC BY-NC-SA 4.0. Research and non-commercial evaluation only. Obtain a separate
 # licence from the National Institute of Informatics (Japan) before any product deployment.
+# The base model, facebook/mms-300m, is CC BY-NC 4.0, so Meta's permission may also be needed.
 #
 # Weights (1.27 GB) download from the pinned revision on first run and are SHA-256 verified.
 

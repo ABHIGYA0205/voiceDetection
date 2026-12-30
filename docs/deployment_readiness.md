@@ -12,10 +12,31 @@ pilot, not for public release. The two blockers are detector accuracy and access
 
 | # | Gap | Why it blocks | Done when |
 | --- | --- | --- | --- |
-| 1 | No accurate detector with product rights | The Apache-2.0 default performs near chance on Indian speech; the accurate NII model is non-commercial ([comparison](../reports/detector_comparison_2026-12.md)) | NII grants a licence, or a self-trained model meets the targets below |
+| 1 | No accurate detector with product rights | The Apache-2.0 default performs near chance on Indian speech; the accurate NII model is non-commercial, and so is the Meta model it is built on ([comparison](../reports/detector_comparison_2026-12.md), [rights](#model-rights)) | A self-trained model with usable rights meets the targets below |
 | 2 | No access to real call audio | A browser hears only the local microphone. Google Play has barred third-party call recording through the Accessibility API since May 2022 | An operator, handset maker, or bank call centre provides an authorised audio path |
 | 3 | No representative evaluation | The current benchmark has 269 clips, simulated phone audio, and two real Hindi speakers | Results on consented real calls, held out by speaker and generator |
 | 4 | No authentication, TLS, or rate limiting per client | The API is open to anyone who can reach port 8000 | Gateway authentication, TLS, per-client quotas, and an external security audit |
+
+## Model rights
+
+Licences as listed on Hugging Face on 31 December 2026. This is not legal advice.
+
+| Model | Its licence | Base model | Base licence |
+| --- | --- | --- | --- |
+| `nii-yamagishilab/mms-300m-anti-deepfake` (tested) | CC BY-NC-SA 4.0 | `facebook/mms-300m` | CC BY-NC 4.0 |
+| `nii-yamagishilab/xls-r-1b-anti-deepfake` (untested) | CC BY-NC-SA 4.0 | `facebook/wav2vec2-xls-r-1b` | Apache-2.0 |
+| `nii-yamagishilab/xls-r-2b-anti-deepfake` (untested) | CC BY-NC-SA 4.0 | `facebook/wav2vec2-xls-r-2b` | Apache-2.0 |
+
+**Chosen route:** train VoiceShield's own detector on `facebook/wav2vec2-xls-r-300m` (Apache-2.0),
+using only speech and voice generators whose licences allow product use. The NII model stays a
+non-commercial comparison target.
+
+Using an NII model in a product would need permission:
+
+- **MMS-300M:** permission from NII alone may not be enough, because Meta's base model is also
+  non-commercial.
+- **XLS-R:** the base models allow commercial use, so NII's permission may be sufficient. These
+  models are several times larger and may be too slow for live calls.
 
 ## Suggested acceptance targets
 
@@ -65,7 +86,7 @@ A LOW result must never be shown as "safe" or "human".
 
 ## Realistic route to a government pilot
 
-1. Secure model rights or train a permissively licensed model.
+1. Train a detector from a permissively licensed base model ([model rights](#model-rights)).
 2. Partner with one bank call centre or operator for a consented pilot of about 3,000 calls.
 3. Have an academic lab repeat the evaluation. IIT Kharagpur is already funded by the IndiaAI
    Mission for a real-time voice deepfake detection system, so approach it as a partner.
