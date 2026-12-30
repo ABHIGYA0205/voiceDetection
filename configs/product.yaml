@@ -9,10 +9,14 @@
 # - Faster real-time response: 3.0s window, 0.5s hop, 2-of-3 elevation, EWMA alpha 0.45.
 # - Softmax temperature scaling (T=1.5) to reduce overconfident saturation on out-of-domain audio.
 #
-# Active model: garystafford/wav2vec2-deepfake-voice-detector (315M Wav2Vec2-Large SSL)
-# Trained on YouTube real speech vs modern neural TTS (ElevenLabs, Kokoro, Hume AI, Polly, etc.).
-# Loads automatically from local cache `models/weights/garystafford-wav2vec2` when present,
-# or downloads from HuggingFace Hub on first run (requires `uv pip install transformers safetensors`).
+# Active model: garystafford/wav2vec2-deepfake-voice-detector (315M Wav2Vec2-Large, Apache-2.0),
+# fine-tuned on 1,866 English clips. The revision and weights SHA-256 are pinned in
+# src/voiceshield/models/ssl_checkpoints.py. Requires the 'ssl' dependency group.
+#
+# KNOWN LIMITATION: in reports/detector_comparison_2026-12.md this model performed close to
+# chance outside its training domain: it flagged most real Hindi clips and missed most cloned
+# Indian-language clips. Do not deploy it as a protective product. configs/antideepfake.yaml
+# is far more accurate but is licensed for non-commercial use only.
 
 audio:
   sample_rate: 16000

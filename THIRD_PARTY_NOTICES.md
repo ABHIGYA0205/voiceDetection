@@ -24,6 +24,15 @@ The verified checkpoint size is `426,428 bytes`.
 It is not committed to this repository. The Apache-2.0 license for VoiceShield
 source code does not grant permission to redistribute that checkpoint.
 
+## SSL detector checkpoints
+
+These weights are downloaded by the user from Hugging Face at pinned revisions and are not
+distributed with this repository.
+
+- `garystafford/wav2vec2-deepfake-voice-detector`: Apache-2.0.
+- `nii-yamagishilab/mms-300m-anti-deepfake`: CC BY-NC-SA 4.0, National Institute of Informatics.
+  Non-commercial use only; product deployment needs a separate licence.
+
 ## Datasets and user audio
 
 ASVspoof and other referenced datasets are not distributed by this repository and

@@ -5,6 +5,8 @@ synthetic speech detection (e.g., MelodyMachine/Deepfake-audio-detection-V2,
 mo-thecreator/Deepfake-audio-detection, Gustking/wav2vec2-large-xlsr-deepfake-audio-classification)
 under the VoiceShield `BaseDetector` contract.
 
+Registered checkpoints (see `ssl_checkpoints`) are revision-pinned and SHA-256 verified.
+
 Compared to 2019-era 85K-parameter raw-waveform models like AASIST-L, pretrained SSL
 speech encoders generalize substantially better across real-world microphones,
 background noise, lossy codecs, and modern neural TTS / voice-cloning engines.
@@ -24,11 +26,15 @@ from voiceshield.core.device import get_device
 from voiceshield.models.base import BaseDetector, DetectorOutput
 from voiceshield.models.calibration import ScoreCalibrator
 from voiceshield.models.provenance import ModelProvenance
+from voiceshield.models.ssl_checkpoints import (
+    GARYSTAFFORD_WAV2VEC2,
+    SSL_CHECKPOINTS,
+    load_registered_checkpoint,
+)
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_SSL_MODEL_SOURCE = "garystafford/wav2vec2-deepfake-voice-detector"
-DEFAULT_SSL_LOCAL_CACHE_DIR = Path("models/weights/garystafford-wav2vec2")
+DEFAULT_SSL_MODEL_SOURCE = GARYSTAFFORD_WAV2VEC2.source
 DEFAULT_SSL_MAX_SAMPLES = 64000  # 4.0 seconds @ 16 kHz
 
 _SPOOF_LABEL_TOKENS = ("fake", "spoof", "synthetic", "ai", "deepfake", "generated", "clone")
@@ -122,6 +128,7 @@ class Wav2Vec2DeepfakeDetector(BaseDetector):
         self.fallback_to_cpu = fallback_to_cpu
         self.device = get_device(preferred=preferred_device, fallback_to_cpu=fallback_to_cpu)
         self.is_mock = _instantiated_model is not None
+        spec = None if self.is_mock else SSL_CHECKPOINTS.get(self.model_source)
 
         if _instantiated_model is not None:
             self.model = _instantiated_model
@@ -130,29 +137,33 @@ class Wav2Vec2DeepfakeDetector(BaseDetector):
             )
             self.spoof_index, self.bonafide_index = resolve_spoof_bonafide_indices(raw_id2label)
         else:
+            logger.info("Loading SSL deepfake detector from %s", self.model_source)
+            if spec is not None and not spec.commercial_use_permitted:
+                logger.warning("%s licence: %s", spec.source, spec.rights_note)
             try:
-                from transformers import AutoModelForAudioClassification
+                if spec is not None:
+                    self.model, raw_id2label = load_registered_checkpoint(
+                        spec, local_files_only=local_files_only
+                    )
+                else:
+                    logger.warning(
+                        "SSL checkpoint %s is not in the pinned registry; its integrity and "
+                        "licence are unverified.",
+                        self.model_source,
+                    )
+                    from transformers import AutoModelForAudioClassification
+
+                    self.model = AutoModelForAudioClassification.from_pretrained(
+                        self.model_source,
+                        local_files_only=local_files_only,
+                        use_safetensors=True,
+                    )
+                    raw_id2label = getattr(getattr(self.model, "config", None), "id2label", None)
             except ImportError as exc:
                 raise ImportError(
-                    "Wav2Vec2DeepfakeDetector requires the optional 'transformers' package. "
-                    "Install it with: uv pip install transformers safetensors"
+                    "Wav2Vec2DeepfakeDetector requires the 'ssl' dependencies. "
+                    "Install them with: uv sync --all-groups"
                 ) from exc
-
-            resolved_source = self.model_source
-            resolved_local_only = local_files_only
-            if (
-                resolved_source == DEFAULT_SSL_MODEL_SOURCE
-                and (DEFAULT_SSL_LOCAL_CACHE_DIR / "config.json").is_file()
-            ):
-                resolved_source = str(DEFAULT_SSL_LOCAL_CACHE_DIR)
-                resolved_local_only = True
-
-            logger.info("Loading SSL deepfake detector from %s", resolved_source)
-            self.model = AutoModelForAudioClassification.from_pretrained(
-                resolved_source,
-                local_files_only=resolved_local_only,
-            )
-            raw_id2label = getattr(getattr(self.model, "config", None), "id2label", None)
             self.spoof_index, self.bonafide_index = resolve_spoof_bonafide_indices(raw_id2label)
 
         param_count = int(sum(p.numel() for p in self.model.parameters()))
@@ -160,19 +171,21 @@ class Wav2Vec2DeepfakeDetector(BaseDetector):
             model_id="mock/aasist-l" if self.is_mock else "hf/wav2vec2-deepfake",
             architecture="wav2vec2_ssl",
             provenance_status="mock" if self.is_mock else "ssl_pretrained",
-            checkpoint_sha256=None,
-            checkpoint_verified=False,
-            expected_checkpoint_sha256=None,
+            checkpoint_sha256=spec.weights_sha256 if spec else None,
+            checkpoint_verified=spec is not None,
+            expected_checkpoint_sha256=spec.weights_sha256 if spec else None,
             upstream_repository=self.model_source if not self.is_mock else None,
-            upstream_commit=None,
+            upstream_commit=spec.revision if spec else None,
             parameter_count=max(1, param_count),
             is_mock=self.is_mock,
-            checkpoint_size_bytes=None,
-            source_license_spdx="Apache-2.0" if not self.is_mock else None,
+            checkpoint_size_bytes=spec.weights_size_bytes if spec else None,
+            source_license_spdx=spec.license_spdx if spec else None,
             checkpoint_rights_note=(
-                f"Pretrained HuggingFace SSL checkpoint loaded from {self.model_source}."
-                if not self.is_mock
+                spec.rights_note
+                if spec
                 else None
+                if self.is_mock
+                else f"Unregistered checkpoint {self.model_source}; licence not reviewed."
             ),
         )
 

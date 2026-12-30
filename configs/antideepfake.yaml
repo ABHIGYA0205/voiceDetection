@@ -1,0 +1,70 @@
+# VoiceShield AntiDeepfake Evaluation Configuration
+# Optimized for real-world microphones, short clips, and responsive streaming.
+#
+# Key upgrades over configs/default.yaml:
+# - Adaptive spectral VAD (handles quiet laptop/mobile mics down to -30 dBFS
+#   while rejecting steady broadband fan/room noise).
+# - Peak-safe linear DC removal + target-RMS gain conditioning before inference.
+# - Short-file evaluation enabled (clips under 3.0s are evaluated with padding).
+# - Faster real-time response: 3.0s window, 0.5s hop, 2-of-3 elevation, EWMA alpha 0.45.
+# - Softmax temperature scaling (T=1.5) to reduce overconfident saturation on out-of-domain audio.
+#
+# Same pipeline as configs/product.yaml with the NII AntiDeepfake MMS-300M detector
+# (Ge et al., "Post-training for Deepfake Speech Detection", arXiv:2506.21090), post-trained on
+# 56,000 hours of genuine speech and 18,000 hours of speech with artifacts.
+#
+# LICENCE: CC BY-NC-SA 4.0. Research and non-commercial evaluation only. Obtain a separate
+# licence from the National Institute of Informatics (Japan) before any product deployment.
+#
+# Weights (1.27 GB) download from the pinned revision on first run and are SHA-256 verified.
+
+audio:
+  sample_rate: 16000
+  channels: 1
+  dtype: "float32"
+  normalize_range:
+    - -1.0
+    - 1.0
+  allow_compressed_formats: true
+
+windowing:
+  window_seconds: 3.0
+  hop_seconds: 0.5
+  min_speech_seconds: 0.6
+  energy_threshold: 0.006
+  allow_short_files: true
+  vad_method: "adaptive_spectral"
+  enable_gain_normalization: true
+
+model:
+  model_id: "hf/wav2vec2-deepfake"
+  architecture: "wav2vec2_ssl"
+  ssl_model_source: "nii-yamagishilab/mms-300m-anti-deepfake"
+  checkpoint_path: "models/weights/AASIST-L.pth"
+  device_preferred: "mps"
+  fallback_to_cpu: true
+  temperature: 1.5
+
+temporal_policy:
+  threshold_high: 0.65
+  threshold_low: 0.35
+  smoothing_method: "ewma"
+  ewma_alpha: 0.45
+  median_window_size: 3
+  elevation_n: 2
+  elevation_m: 3
+  hysteresis_consecutive_drops: 2
+  timing_gap_threshold_seconds: 0.25
+
+evaluation:
+  dcf:
+    c_miss: 1.0
+    c_fa: 10.0
+    p_target: 0.05
+  target_tpr_levels:
+    - 0.90
+    - 0.95
+    - 0.99
+  bootstrap_iterations: 500
+  bootstrap_ci_level: 0.95
+  ece_num_bins: 10
