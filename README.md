@@ -23,6 +23,7 @@ accuracy.
 | ASVspoof 2019 LA prerequisites | **Passed** | The official evaluation protocol contains 71,237 unique trials: 7,355 bona fide and 63,882 spoof. All protocol IDs have matching audio; 696 permitted extra FLAC files are ignored. |
 | Full ASVspoof 2019 LA baseline | **Reproduced** | **0.99% EER** across 71,237 trials with the official AASIST-L checkpoint at commit `f67383a`. See the [reproduction evidence](reports/asvspoof2019_la_reproduction.md). |
 | Official min t-DCF | **Not computed** | The current reproduction runner does not implement the official ASVspoof min t-DCF calculation. Its generic normalized minDCF is not a substitute. |
+| Real-speech and phone-channel check | **Default detectors not fit for field use** | On 269 clips, the `product.yaml` model flagged 35% of real speech and caught 5% of fakes over a simulated phone line. The opt-in NII AntiDeepfake model flagged 1% and caught 71%, but is licensed for non-commercial use. See the [comparison](reports/detector_comparison_2026-12.md). |
 | Calibration and modern-generator accuracy | **Not established** | Scores remain uncalibrated, thresholds remain operating heuristics, and broad reliability across modern TTS, voice cloning, languages, codecs, noise, and replay has not been demonstrated. |
 
 The [upstream AASIST results](https://github.com/clovaai/aasist/blob/a04c9863f63d44471dde8a6abcb3b082b07cd1d1/README.md)
@@ -139,6 +140,19 @@ make api
 # Server starts at http://127.0.0.1:8000
 # OpenAPI Docs: http://127.0.0.1:8000/docs
 ```
+
+Other detectors:
+
+```bash
+# Most accurate in our tests. CC BY-NC-SA 4.0: research and non-commercial evaluation only.
+# Downloads 1.27 GB on first run and verifies its SHA-256.
+make api-antideepfake
+
+# Apache-2.0 model; not accurate enough for real use
+make api-product
+```
+
+Read [Public Deployment Readiness](docs/deployment_readiness.md) before planning any pilot.
 
 ### 4.2 React + TypeScript + Vite Dashboard
 ```bash

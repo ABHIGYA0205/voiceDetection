@@ -1,0 +1,264 @@
+{
+  "alert_definition": "A clip counts as flagged only when the temporal policy reaches HIGH.",
+  "conditions": {
+    "clean": {
+      "clips": 269,
+      "detection": {
+        "ci_95": {
+          "denominator": 173,
+          "lower": 0.808407194291826,
+          "method": "wilson_95",
+          "numerator": 150,
+          "upper": 0.9097501928216215
+        },
+        "rate": 0.8670520231213873
+      },
+      "eer": 0.040698,
+      "false_alarm": {
+        "ci_95": {
+          "denominator": 96,
+          "lower": 0.0018411702168162486,
+          "method": "wilson_95",
+          "numerator": 1,
+          "upper": 0.056666176227157854
+        },
+        "rate": 0.010416666666666666
+      },
+      "slices": {
+        "IndicSynth/bn/fake:xtts_v2": {
+          "clips": 32,
+          "decisions": {
+            "high": 32
+          }
+        },
+        "IndicSynth/hi/fake:xtts_v2": {
+          "clips": 32,
+          "decisions": {
+            "high": 32
+          }
+        },
+        "IndicSynth/ta/fake:xtts_v2": {
+          "clips": 32,
+          "decisions": {
+            "high": 31,
+            "uncertain": 1
+          }
+        },
+        "IndicSynth/te/fake:xtts_v2": {
+          "clips": 32,
+          "decisions": {
+            "high": 32
+          }
+        },
+        "IndicTTS-Hindi/hi/real": {
+          "clips": 32,
+          "decisions": {
+            "high": 1,
+            "low": 27,
+            "uncertain": 4
+          }
+        },
+        "LibriSpeech-test-clean/en/real": {
+          "clips": 32,
+          "decisions": {
+            "low": 29,
+            "uncertain": 3
+          }
+        },
+        "garystafford-train/en/fake:AmazonPolly": {
+          "clips": 5,
+          "decisions": {
+            "high": 3,
+            "uncertain": 2
+          }
+        },
+        "garystafford-train/en/fake:ElevenLabs": {
+          "clips": 7,
+          "decisions": {
+            "high": 2,
+            "low": 3,
+            "uncertain": 2
+          }
+        },
+        "garystafford-train/en/fake:HumeAI": {
+          "clips": 9,
+          "decisions": {
+            "high": 5,
+            "uncertain": 4
+          }
+        },
+        "garystafford-train/en/fake:Kokoro": {
+          "clips": 10,
+          "decisions": {
+            "high": 6,
+            "low": 1,
+            "uncertain": 3
+          }
+        },
+        "garystafford-train/en/fake:Luvvoice": {
+          "clips": 9,
+          "decisions": {
+            "high": 3,
+            "low": 1,
+            "uncertain": 5
+          }
+        },
+        "garystafford-train/en/fake:Speechify": {
+          "clips": 5,
+          "decisions": {
+            "high": 4,
+            "uncertain": 1
+          }
+        },
+        "garystafford-train/en/real": {
+          "clips": 32,
+          "decisions": {
+            "low": 29,
+            "uncertain": 3
+          }
+        }
+      },
+      "unscored_clips": 1
+    },
+    "phone": {
+      "clips": 269,
+      "detection": {
+        "ci_95": {
+          "denominator": 173,
+          "lower": 0.6394316253981064,
+          "method": "wilson_95",
+          "numerator": 123,
+          "upper": 0.7733675026277335
+        },
+        "rate": 0.7109826589595376
+      },
+      "eer": 0.063158,
+      "false_alarm": {
+        "ci_95": {
+          "denominator": 96,
+          "lower": 0.0,
+          "method": "wilson_95",
+          "numerator": 0,
+          "upper": 0.038475587857675686
+        },
+        "rate": 0.0
+      },
+      "slices": {
+        "IndicSynth/bn/fake:xtts_v2": {
+          "clips": 32,
+          "decisions": {
+            "high": 29,
+            "uncertain": 3
+          }
+        },
+        "IndicSynth/hi/fake:xtts_v2": {
+          "clips": 32,
+          "decisions": {
+            "high": 26,
+            "uncertain": 6
+          }
+        },
+        "IndicSynth/ta/fake:xtts_v2": {
+          "clips": 32,
+          "decisions": {
+            "high": 27,
+            "uncertain": 5
+          }
+        },
+        "IndicSynth/te/fake:xtts_v2": {
+          "clips": 32,
+          "decisions": {
+            "high": 31,
+            "uncertain": 1
+          }
+        },
+        "IndicTTS-Hindi/hi/real": {
+          "clips": 32,
+          "decisions": {
+            "low": 31,
+            "uncertain": 1
+          }
+        },
+        "LibriSpeech-test-clean/en/real": {
+          "clips": 32,
+          "decisions": {
+            "low": 28,
+            "uncertain": 4
+          }
+        },
+        "garystafford-train/en/fake:AmazonPolly": {
+          "clips": 5,
+          "decisions": {
+            "high": 2,
+            "low": 3
+          }
+        },
+        "garystafford-train/en/fake:ElevenLabs": {
+          "clips": 7,
+          "decisions": {
+            "high": 1,
+            "low": 2,
+            "uncertain": 4
+          }
+        },
+        "garystafford-train/en/fake:HumeAI": {
+          "clips": 9,
+          "decisions": {
+            "high": 2,
+            "low": 2,
+            "uncertain": 5
+          }
+        },
+        "garystafford-train/en/fake:Kokoro": {
+          "clips": 10,
+          "decisions": {
+            "low": 5,
+            "uncertain": 5
+          }
+        },
+        "garystafford-train/en/fake:Luvvoice": {
+          "clips": 9,
+          "decisions": {
+            "high": 3,
+            "low": 3,
+            "uncertain": 3
+          }
+        },
+        "garystafford-train/en/fake:Speechify": {
+          "clips": 5,
+          "decisions": {
+            "high": 2,
+            "low": 1,
+            "uncertain": 2
+          }
+        },
+        "garystafford-train/en/real": {
+          "clips": 32,
+          "decisions": {
+            "low": 32
+          }
+        }
+      },
+      "unscored_clips": 3
+    }
+  },
+  "config_hash": "6e5fd927134d9f7d2c2c74c35ef114779741a9b6cd6f86a58bdf6bbe2c1cd937",
+  "hop_seconds": 0.5,
+  "manifest_sha256": "d7f0e99a41f500ea9852ddaff3d5e2a08d9e19275330db5000dd0e4e8efdc0cd",
+  "model": {
+    "architecture": "wav2vec2_ssl",
+    "checkpoint_rights_note": "CC BY-NC-SA 4.0: non-commercial research and evaluation only. Obtain a separate licence from the National Institute of Informatics before any product deployment.",
+    "checkpoint_sha256": "9bd5d9785bf72f91dfca8508651354946c4b307921cb358505e1b94035102224",
+    "checkpoint_size_bytes": 1269622944,
+    "checkpoint_verified": true,
+    "expected_checkpoint_sha256": "9bd5d9785bf72f91dfca8508651354946c4b307921cb358505e1b94035102224",
+    "is_mock": false,
+    "model_id": "hf/wav2vec2-deepfake",
+    "parameter_count": 315440770,
+    "provenance_status": "ssl_pretrained",
+    "source_license_spdx": "CC-BY-NC-SA-4.0",
+    "upstream_commit": "7928e119e09f616b2ce698892e00ca22dbaa40bf",
+    "upstream_repository": "nii-yamagishilab/mms-300m-anti-deepfake"
+  },
+  "scope": "Small-sample engineering benchmark; not a certified accuracy claim."
+}

@@ -34,7 +34,7 @@ export default defineConfig({
     {
       command:
         `VOICESHIELD_API_TARGET=http://127.0.0.1:${mockApiPort} ` +
-        `npm run preview -- --host 127.0.0.1 --port ${mockPreviewPort} --strictPort`,
+        `npm run preview -- --host 127.0.0.1 --port ${mockPreviewPort} --strictPort --bypass-lock`,
       url: `http://127.0.0.1:${mockPreviewPort}`,
       reuseExistingServer: false,
       timeout: 60000,
@@ -42,7 +42,7 @@ export default defineConfig({
     {
       command:
         `VOICESHIELD_API_TARGET=http://127.0.0.1:${missingApiPort} ` +
-        `npm run preview -- --host 127.0.0.1 --port ${missingPreviewPort} --strictPort`,
+        `npm run preview -- --host 127.0.0.1 --port ${missingPreviewPort} --strictPort --bypass-lock`,
       url: `http://127.0.0.1:${missingPreviewPort}`,
       reuseExistingServer: false,
       timeout: 60000,

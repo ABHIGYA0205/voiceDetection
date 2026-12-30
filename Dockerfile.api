@@ -5,7 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     VOICESHIELD_CONFIG_PATH=configs/product.yaml \
     VOICESHIELD_DEVICE=cpu \
-    VOICESHIELD_CORS_ORIGINS=*
+    VOICESHIELD_CORS_ORIGINS=http://localhost:8080,http://127.0.0.1:8080
 
 WORKDIR /app
 
@@ -31,8 +31,9 @@ RUN pip install \
         "uvicorn[standard]>=0.28.0" \
         "python-multipart>=0.0.9" \
         "httpx>=0.27.0" \
-        transformers \
-        safetensors
+        "transformers>=5.25,<6" \
+        "safetensors>=0.4.3" \
+        "huggingface-hub>=1.0"
 
 COPY src ./src
 COPY services ./services

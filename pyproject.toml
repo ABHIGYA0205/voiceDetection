@@ -44,6 +44,11 @@ api = [
     "python-multipart>=0.0.9",
     "httpx>=0.27.0",
 ]
+ssl = [
+    "transformers>=5.25,<6",
+    "safetensors>=0.4.3",
+    "huggingface-hub>=1.0",
+]
 
 [dependency-groups]
 dev = [
@@ -67,6 +72,11 @@ api = [
     "uvicorn[standard]>=0.28.0",
     "python-multipart>=0.0.9",
     "httpx>=0.27.0",
+]
+ssl = [
+    "transformers>=5.25,<6",
+    "safetensors>=0.4.3",
+    "huggingface-hub>=1.0",
 ]
 
 [project.scripts]

@@ -27,6 +27,7 @@ ALLOWED = {
     "0BSD",
     "PSF-2.0",
     "Python-2.0",
+    "CNRI-Python",
     "MPL-2.0",
     "CC0-1.0",
     "BlueOak-1.0.0",
@@ -101,7 +102,13 @@ def python_license(dist: metadata.Distribution) -> str:
     raw_values = dist.metadata.get_all("License") or []
     raw = raw_values[0].strip() if raw_values else ""
     if raw and raw.lower() not in {"unknown", "see license in"}:
-        if raw in ALLOWED:
+        if raw == "Apache 2.0 License":
+            return "Apache-2.0"
+        try:
+            symbols = {str(symbol) for symbol in licensing.parse(raw, validate=True).symbols}
+        except Exception:
+            symbols = set()
+        if symbols and symbols <= ALLOWED:
             return raw
         normalized = " ".join(raw.split())
         fingerprint = hashlib.sha256(normalized.encode()).hexdigest()
@@ -114,6 +121,7 @@ def python_license(dist: metadata.Distribution) -> str:
             mapping = {
                 "Apache Software License": "Apache-2.0",
                 "MIT License": "MIT",
+                "ISC License (ISCL)": "ISC",
                 "BSD License": "BSD-3-Clause",
                 "Mozilla Public License 2.0 (MPL 2.0)": "MPL-2.0",
                 "Python Software Foundation License": "PSF-2.0",
