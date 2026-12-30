@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from httpx import Response
 
 from services.api.main import app
 
 
-def _readiness_pair(client: TestClient) -> tuple[Response, Response]:
+def _readiness_pair(client: TestClient) -> tuple[Any, Any]:
     return client.get("/ready"), client.get("/api/v1/ready")
 
 
